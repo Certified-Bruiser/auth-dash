@@ -5,6 +5,7 @@ import { supabase } from "../lib/supabase";
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
 export interface BusinessProfile {
+  discovery_finished?: boolean;
   business_name: string | null;
   description: string | null;
   industry: string | null;
@@ -13,11 +14,19 @@ export interface BusinessProfile {
   products_services: string[];
   target_customers: string[];
   customer_needs: string[];
+  agent_name: string | null;
   agent_purpose: string | null;
   agent_responsibilities: string[];
+  agent_personality: string | null;
   communication_tone: string | null;
   language: string | null;
   business_rules: string[];
+  escalation_rules: string | null;
+  human_handoff_conditions: string | null;
+  resolved_optional_fields?: string[];
+  provenance?: Record<string, { source?: string }>;
+  agent_configuration?: Partial<AgentFields>;
+  agent_configuration_provenance?: Record<string, { source?: string }>;
   unknowns: string[];
   unresolved_questions: string[];
   conflicts: Array<{ field: string; statement: string; quote: string; source: string }>;
@@ -32,11 +41,15 @@ export const editableProfileFields = [
   "products_services",
   "target_customers",
   "customer_needs",
+  "agent_name",
   "agent_purpose",
   "agent_responsibilities",
+  "agent_personality",
   "communication_tone",
   "language",
   "business_rules",
+  "escalation_rules",
+  "human_handoff_conditions",
 ] as const satisfies readonly (keyof BusinessProfile)[];
 
 type EditableProfileField = typeof editableProfileFields[number];
@@ -55,6 +68,7 @@ export interface AgentFields {
   description: string;
   purpose: string;
   goals: string;
+  personality?: string;
   tone: string;
   language: string;
   businessContext: string;
@@ -65,21 +79,33 @@ export interface AgentFields {
   humanHandoffConditions?: string;
 }
 
-type TranscriptTurn = string | { role: "user" | "assistant"; content: string; sent_at?: string };
+type TranscriptTurn = string | { role: "user" | "assistant"; content: string; sent_at?: string; mode?: InteractionMode };
 type ConversationMessage = { role: "user" | "assistant" | "system"; content: string; sentAt?: string };
 type UploadedDocument = { id: string; filename: string; processed: boolean };
+export type InteractionMode = "chat" | "voice";
 
 const MAX_DOCUMENT_SIZE_BYTES = 2 * 1024 * 1024;
 
 interface VoiceOnboardingProps {
   active?: boolean;
   resumeSessionId?: string | null;
+  onSessionStarted?: (sessionId: string) => void;
+  onSessionFinished?: (sessionId: string) => void;
+  onResumeUnavailable?: (sessionId: string, associatedAgentId?: string | null) => void | Promise<void>;
   onCreateAgent: (
     sessionId: string,
     fields: AgentFields,
     profile: BusinessProfile,
     associatedAgentId?: string | null,
+    interactionMode?: InteractionMode,
   ) => Promise<{ id: string }>;
+  onSyncAgent: (
+    sessionId: string,
+    fields: AgentFields,
+    profile: BusinessProfile,
+    associatedAgentId: string,
+    interactionMode: InteractionMode,
+  ) => Promise<void>;
 }
 
 interface ResearchJob {
@@ -125,6 +151,23 @@ type SpeechRecognitionWindow = Window & {
 };
 
 const greeting = "Hi! What would you like your agent to do?";
+
+const emptyAgentFields: AgentFields = {
+  name: "",
+  description: "",
+  purpose: "",
+  goals: "",
+  personality: "",
+  tone: "",
+  language: "",
+  businessContext: "",
+  systemInstructions: "",
+  allowedTopics: [],
+  restrictedTopics: [],
+  escalationRules: "",
+  humanHandoffConditions: "",
+};
+
 function getRecognitionConstructor(): SpeechRecognitionConstructor | null {
   if (typeof window === "undefined") return null;
   const speechWindow = window as SpeechRecognitionWindow;
@@ -134,7 +177,11 @@ function getRecognitionConstructor(): SpeechRecognitionConstructor | null {
 export default function VoiceOnboarding({
   active = true,
   resumeSessionId = null,
+  onSessionStarted,
+  onSessionFinished,
+  onResumeUnavailable,
   onCreateAgent,
+  onSyncAgent,
 }: VoiceOnboardingProps) {
   const [mode, setMode] = useState<"chat" | "voice">("voice");
   const [isListening, setIsListening] = useState(false);
@@ -150,19 +197,29 @@ export default function VoiceOnboarding({
   const [uploadedDocuments, setUploadedDocuments] = useState<UploadedDocument[]>([]);
   const [assistantReply, setAssistantReply] = useState("");
   const [profile, setProfile] = useState<BusinessProfile | null>(null);
+  const [agentFields, setAgentFields] = useState<AgentFields>(emptyAgentFields);
+  const [discoveryFinished, setDiscoveryFinished] = useState(false);
+  const [profileReady, setProfileReady] = useState(false);
+  const [configurationGenerated, setConfigurationGenerated] = useState(false);
   const [completionRecorded, setCompletionRecorded] = useState(false);
+  const [agentProgress, setAgentProgress] = useState(0);
   const [research, setResearch] = useState<ResearchJob[]>([]);
   const [associatedAgentId, setAssociatedAgentId] = useState<string | null>(null);
   const [isCreatingAgent, setIsCreatingAgent] = useState(false);
   const [isUploadingDocument, setIsUploadingDocument] = useState(false);
+  const [testInvitationContinued, setTestInvitationContinued] = useState(false);
+  const [isStartingTest, setIsStartingTest] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState("");
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const documentInputRef = useRef<HTMLInputElement | null>(null);
   const conversationRef = useRef<HTMLDivElement | null>(null);
+  const conversationNearBottomRef = useRef(true);
   const researchPollInFlightRef = useRef(false);
   const resumeSessionInFlightRef = useRef<string | null>(null);
+  const sessionIdRef = useRef("");
   const transcriptRef = useRef("");
   const turnInFlightRef = useRef(false);
+  const retryTurnRef = useRef<{ text: string; sentAt: string } | null>(null);
   const sessionStartInFlightRef = useRef(false);
   const firstAssistantTimingRef = useRef<number | null>(null);
   const creationInFlightRef = useRef(false);
@@ -175,6 +232,13 @@ export default function VoiceOnboarding({
   const playbackGenerationRef = useRef(0);
   const modeRef = useRef<"chat" | "voice">("voice");
   const modeEpochRef = useRef(0);
+  const profileRef = useRef<BusinessProfile | null>(null);
+  const agentFieldsRef = useRef<AgentFields>(emptyAgentFields);
+  const summarySaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSummarySavesRef = useRef(new Set<Promise<void>>());
+  const dirtySummaryFieldsRef = useRef(new Set<keyof AgentFields>());
+  const summaryFieldVersionsRef = useRef(new Map<keyof AgentFields, number>());
+  const summarySaveSequenceRef = useRef(0);
   const Recognition = getRecognitionConstructor();
   const speechOutputAvailable = typeof window !== "undefined" && "speechSynthesis" in window;
 
@@ -298,6 +362,149 @@ export default function VoiceOnboarding({
 
   const replayAssistantReply = () => speakText(assistantReply || greeting);
 
+  const setCurrentProfile = (nextProfile: BusinessProfile | null, progress?: unknown) => {
+    profileRef.current = nextProfile;
+    setProfile(nextProfile);
+    if (typeof progress === "number" && Number.isFinite(progress) && progress >= 0 && progress <= 100) {
+      setAgentProgress(progress);
+    }
+  };
+
+  const setCurrentAgentFields = (nextFields: AgentFields) => {
+    agentFieldsRef.current = nextFields;
+    setAgentFields(nextFields);
+  };
+
+  const editSummaryField = (field: keyof AgentFields, text: string) => {
+    const value = field === "allowedTopics" || field === "restrictedTopics"
+      ? text.split("\n").map(item => item.trim()).filter(Boolean)
+      : text;
+    const nextFields = { ...agentFieldsRef.current, [field]: value } as AgentFields;
+    agentFieldsRef.current = nextFields;
+    summaryFieldVersionsRef.current.set(field, (summaryFieldVersionsRef.current.get(field) || 0) + 1);
+    summarySaveSequenceRef.current += 1;
+    dirtySummaryFieldsRef.current.add(field);
+    setAgentFields(nextFields);
+  };
+
+  const updateSummaryField = async (field: keyof AgentFields, text: string) => {
+    const value = field === "allowedTopics" || field === "restrictedTopics"
+      ? text.split("\n").map(item => item.trim()).filter(Boolean)
+      : text;
+    const updatedFields = { ...agentFieldsRef.current, [field]: value } as AgentFields;
+    agentFieldsRef.current = updatedFields;
+    dirtySummaryFieldsRef.current.add(field);
+    setAgentFields(updatedFields);
+    if (!sessionId) return;
+
+    const version = (summaryFieldVersionsRef.current.get(field) || 0) + 1;
+    summaryFieldVersionsRef.current.set(field, version);
+    const sequence = ++summarySaveSequenceRef.current;
+    const save = summarySaveQueueRef.current.then(async () => {
+      const data = await onboardingRequest(`/sessions/${sessionId}/profile`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          agent_fields: updatedFields,
+          manual_agent_fields: [field],
+        }),
+      });
+      if (sequence === summarySaveSequenceRef.current) {
+        setCurrentProfile(data.profile, data.configuration_progress);
+      }
+      if (associatedAgentId && data.agent_fields) {
+        await onSyncAgent(sessionId, data.agent_fields, data.profile, associatedAgentId, modeRef.current);
+      }
+      if (summaryFieldVersionsRef.current.get(field) === version) {
+        dirtySummaryFieldsRef.current.delete(field);
+      }
+    }).catch(error => {
+      setVoiceMessage(error instanceof Error ? error.message : "The summary edit could not be saved.");
+    });
+    summarySaveQueueRef.current = save;
+    pendingSummarySavesRef.current.add(save);
+    try {
+      await save;
+    } finally {
+      pendingSummarySavesRef.current.delete(save);
+    }
+  };
+
+  const flushSummarySaves = async () => {
+    while (pendingSummarySavesRef.current.size) {
+      await Promise.all([...pendingSummarySavesRef.current]);
+    }
+    if (!dirtySummaryFieldsRef.current.size) return;
+
+    for (const field of [...dirtySummaryFieldsRef.current]) {
+      const value = agentFieldsRef.current[field];
+      void updateSummaryField(field, Array.isArray(value) ? value.join("\n") : value || "");
+    }
+    while (pendingSummarySavesRef.current.size) {
+      await Promise.all([...pendingSummarySavesRef.current]);
+    }
+    if (dirtySummaryFieldsRef.current.size) {
+      throw new Error("Some summary edits could not be saved. Retry the field save before continuing.");
+    }
+  };
+
+  const summarySections: Array<{
+    title: string;
+    fields: Array<{ field: keyof AgentFields; label: string }>;
+  }> = [
+    {
+      title: "Meet your assistant",
+      fields: [
+        { field: "name", label: "Assistant name" },
+        { field: "description", label: "About your assistant" },
+        { field: "purpose", label: "What your assistant is for" },
+      ],
+    },
+    {
+      title: "How it will help",
+      fields: [
+        { field: "goals", label: "What your assistant will help with" },
+        { field: "allowedTopics", label: "What your assistant can help with" },
+        { field: "restrictedTopics", label: "What your assistant should avoid" },
+      ],
+    },
+    {
+      title: "How it communicates",
+      fields: [
+        { field: "personality", label: "How your assistant behaves" },
+        { field: "tone", label: "How your assistant speaks" },
+        { field: "language", label: "Language it uses" },
+      ],
+    },
+    {
+      title: "When it needs help",
+      fields: [
+        { field: "escalationRules", label: "What happens when it needs help" },
+        { field: "humanHandoffConditions", label: "When it should involve a person" },
+      ],
+    },
+    {
+      title: "Additional details",
+      fields: [
+        { field: "businessContext", label: "About your business or situation" },
+        { field: "systemInstructions", label: "How your assistant should work" },
+      ],
+    },
+  ];
+
+  const testCurrentAgent = async () => {
+    if (!sessionId || !profile || isStartingTest) return;
+
+    setIsStartingTest(true);
+    setVoiceMessage("");
+    try {
+      await createAgent();
+    } catch (error) {
+      setVoiceMessage(error instanceof Error ? error.message : "The draft could not be saved for review.");
+    } finally {
+      setIsStartingTest(false);
+    }
+  };
+
   const onboardingRequest = async (
     path: string,
     init: RequestInit = {},
@@ -338,6 +545,7 @@ export default function VoiceOnboarding({
     setConsented(true);
     setIsStarting(true);
     setVoiceMessage("");
+    setAgentProgress(0);
     requestAnimationFrame(() => {
       console.info("[ONBOARDING START TIMING] chat_shell_visible_ms", Math.round(performance.now() - startedAt));
     });
@@ -348,7 +556,11 @@ export default function VoiceOnboarding({
       console.info("[ONBOARDING START TIMING] session_request_ms", Math.round(sessionReceivedAt - requestStartedAt));
       console.info("[ONBOARDING START TIMING] entry_to_session_ms", Math.round(sessionReceivedAt - startedAt));
       setSessionId(data.id);
-      setProfile(data.profile);
+      sessionIdRef.current = data.id;
+      window.localStorage.setItem("activeOnboardingSessionId", data.id);
+      onSessionStarted?.(data.id);
+      setCurrentProfile(data.profile, data.configuration_progress);
+      setCurrentAgentFields(data.agent_fields || emptyAgentFields);
       const firstReply = typeof data.assistant_reply === "string" && data.assistant_reply.trim()
         ? data.assistant_reply
         : greeting;
@@ -361,10 +573,14 @@ export default function VoiceOnboarding({
       setAssistantReply(firstReply);
       if (modeRef.current === "voice") speakText(firstReply);
       setCompletionRecorded(false);
+      setDiscoveryFinished(false);
+      setProfileReady(false);
+      setConfigurationGenerated(false);
       setTranscript("");
       transcriptRef.current = "";
       setResearch([]);
       setAssociatedAgentId(null);
+      setTestInvitationContinued(false);
       setConsented(true);
       setVoiceMessage("Onboarding is ready. Start speaking when you are.");
     } catch (error) {
@@ -382,23 +598,58 @@ export default function VoiceOnboarding({
   const resumeOnboarding = async (id: string) => {
     if (resumeSessionInFlightRef.current === id) return;
     resumeSessionInFlightRef.current = id;
+    sessionIdRef.current = id;
+    turnInFlightRef.current = false;
     setIsStarting(true);
     setVoiceMessage("");
     setSessionId("");
     setProfile(null);
+    profileRef.current = null;
     setConversationMessages([]);
     setUploadedDocuments([]);
     setAssociatedAgentId(null);
     setConsented(false);
     setCompletionRecorded(false);
+    setDiscoveryFinished(false);
+    setProfileReady(false);
+    setConfigurationGenerated(false);
+    setIsProcessing(false);
     setTranscript("");
     transcriptRef.current = "";
     setAssistantReply("");
     setResearch([]);
+    setTestInvitationContinued(false);
     endedRef.current = false;
     try {
       const data = await onboardingRequest(`/sessions/${id}`);
+      if (sessionIdRef.current !== id) return;
+      const associatedAgentId = typeof data.agent_id === "string" && data.agent_id.trim()
+        ? data.agent_id
+        : null;
+      const discoveryFinished = Boolean(data.discovery_finished ?? data.profile?.discovery_finished);
+      const completionRecorded = Boolean(data.completion_recorded ?? data.profile?.completion_recorded);
+      if (completionRecorded && associatedAgentId) {
+        if (window.localStorage.getItem("activeOnboardingSessionId") === id) {
+          window.localStorage.removeItem("activeOnboardingSessionId");
+        }
+        sessionIdRef.current = "";
+        setSessionId("");
+        await onResumeUnavailable?.(id, associatedAgentId);
+        return;
+      }
+      window.localStorage.setItem("activeOnboardingSessionId", id);
+      onSessionStarted?.(id);
       const savedTranscript: TranscriptTurn[] = data.transcript || [];
+      const savedMode = [...savedTranscript].reverse().find(
+        (turn): turn is { role: "user"; content: string; mode: InteractionMode } =>
+          typeof turn !== "string"
+          && turn.role === "user"
+          && (turn.mode === "chat" || turn.mode === "voice"),
+      )?.mode;
+      if (savedMode) {
+        modeRef.current = savedMode;
+        setMode(savedMode);
+      }
       const savedMessages: ConversationMessage[] = savedTranscript.flatMap<ConversationMessage>(turn => {
         if (typeof turn === "string") return [{ role: "user", content: turn }];
         if ((turn.role === "user" || turn.role === "assistant") && typeof turn.content === "string") {
@@ -411,8 +662,12 @@ export default function VoiceOnboarding({
           typeof turn !== "string" && turn.role === "assistant",
       )?.content || data.assistant_reply || "";
       setSessionId(data.id);
-      setProfile(data.profile);
-      setCompletionRecorded(Boolean(data.completion_recorded));
+      setCurrentProfile(data.profile, data.configuration_progress);
+      setCurrentAgentFields(data.agent_fields || emptyAgentFields);
+      setDiscoveryFinished(discoveryFinished);
+      setProfileReady(Boolean(data.profile_ready));
+      setConfigurationGenerated(Boolean(data.configuration_generated));
+      setCompletionRecorded(completionRecorded);
       setTranscript("");
       transcriptRef.current = "";
       setConversationMessages(current => [
@@ -422,13 +677,24 @@ export default function VoiceOnboarding({
       setUploadedDocuments(data.documents || []);
       setAssistantReply(latestAssistantReply);
       setResearch(data.research || []);
-      setAssociatedAgentId(data.agent_id || null);
-      endedRef.current = false;
-      setIsEnded(false);
+      setAssociatedAgentId(associatedAgentId);
+      const discoveryReadyForReview = discoveryFinished && Boolean(data.profile_ready);
+      endedRef.current = discoveryReadyForReview;
+      setIsEnded(discoveryReadyForReview);
       setConsented(true);
       setVoiceMessage("Onboarding session resumed.");
     } catch (error) {
-      setVoiceMessage(error instanceof Error ? error.message : "This onboarding session could not be reopened.");
+      const message = error instanceof Error ? error.message : "This onboarding session could not be reopened.";
+      if (message.toLowerCase().includes("onboarding session not found")) {
+        if (window.localStorage.getItem("activeOnboardingSessionId") === id) {
+          window.localStorage.removeItem("activeOnboardingSessionId");
+        }
+        sessionIdRef.current = "";
+        setSessionId("");
+        await onResumeUnavailable?.(id, null);
+        return;
+      }
+      setVoiceMessage(message);
     } finally {
       if (resumeSessionInFlightRef.current === id) {
         resumeSessionInFlightRef.current = null;
@@ -448,15 +714,30 @@ export default function VoiceOnboarding({
     }
   }, [active, resumeSessionId, sessionId]);
 
-  const createAgent = async () => {
-    if (!sessionId || !profile || creationInFlightRef.current) return;
+  const createAgent = async (latestProfile: BusinessProfile | null = profile) => {
+    const activeSessionId = sessionIdRef.current;
+    if (!activeSessionId || (!latestProfile && !profileRef.current) || creationInFlightRef.current) return;
     creationInFlightRef.current = true;
     setIsCreatingAgent(true);
     setVoiceMessage("");
     try {
-      const fields = await onboardingRequest(`/sessions/${sessionId}/agent-fields`, { method: "POST" });
-      const agent = await onCreateAgent(sessionId, fields, profile, associatedAgentId);
+      await flushSummarySaves();
+      const fields = await onboardingRequest(`/sessions/${activeSessionId}/agent-fields`, { method: "POST" });
+      if (sessionIdRef.current !== activeSessionId) return;
+      const refreshedSession = await onboardingRequest(`/sessions/${activeSessionId}`);
+      if (sessionIdRef.current !== activeSessionId) return;
+      setCurrentProfile(refreshedSession.profile, refreshedSession.configuration_progress);
+      const currentAgentId = refreshedSession.agent_id || associatedAgentId;
+      setAssociatedAgentId(currentAgentId);
+      setCurrentAgentFields(fields);
+      setConfigurationGenerated(Boolean(refreshedSession.configuration_generated));
+      setCompletionRecorded(Boolean(refreshedSession.completion_recorded));
+      const currentProfile = refreshedSession.profile || profileRef.current || latestProfile;
+      const agent = await onCreateAgent(activeSessionId, fields, currentProfile, currentAgentId, modeRef.current);
+      if (sessionIdRef.current !== activeSessionId) return;
       setAssociatedAgentId(agent.id);
+      window.localStorage.removeItem("activeOnboardingSessionId");
+      onSessionFinished?.(activeSessionId);
     } catch (error) {
       setVoiceMessage(error instanceof Error ? error.message : "The reviewed profile could not be saved.");
     } finally {
@@ -467,25 +748,44 @@ export default function VoiceOnboarding({
 
   const submitTurn = async (text: string) => {
     const normalizedText = text.trim();
-    if (!sessionId || endedRef.current || !normalizedText || turnInFlightRef.current) return;
+    const submittedSessionId = sessionIdRef.current;
+    if (!submittedSessionId || endedRef.current || !normalizedText || turnInFlightRef.current) return;
     const submittedMode = modeRef.current;
     const submittedModeEpoch = modeEpochRef.current;
-    const sentAt = new Date().toISOString();
+    const retrying = retryTurnRef.current?.text === normalizedText;
+    const sentAt = retrying ? retryTurnRef.current!.sentAt : new Date().toISOString();
+    retryTurnRef.current = { text: normalizedText, sentAt };
     turnInFlightRef.current = true;
-    setConversationMessages(current => [...current, { role: "user", content: normalizedText, sentAt }]);
+    if (!retrying) {
+      setConversationMessages(current => [...current, { role: "user", content: normalizedText, sentAt }]);
+    }
     setTranscript("");
     transcriptRef.current = "";
     setTextMessage("");
     setAssistantReply("");
     setIsProcessing(true);
     try {
-      const data = await onboardingRequest(`/sessions/${sessionId}/turns`, {
+      const data = await onboardingRequest(`/sessions/${submittedSessionId}/turns`, {
         method: "POST",
         body: JSON.stringify({ text: normalizedText, sent_at: sentAt, mode: submittedMode }),
       });
-      setProfile(data.profile);
+      if (sessionIdRef.current !== submittedSessionId) return;
+      setCurrentProfile(data.profile, data.configuration_progress);
+      setCurrentAgentFields(data.agent_fields || emptyAgentFields);
+      const discoveryComplete = Boolean(data.discovery_finished ?? data.profile?.discovery_finished);
+      setDiscoveryFinished(discoveryComplete);
+      setProfileReady(Boolean(data.profile_ready));
+      setConfigurationGenerated(Boolean(data.configuration_generated));
       setCompletionRecorded(Boolean(data.completion_recorded));
       setResearch(data.research || []);
+      if (associatedAgentId && data.agent_fields) {
+        try {
+          await onSyncAgent(sessionId, data.agent_fields, data.profile, associatedAgentId, modeRef.current);
+        } catch {
+          setVoiceMessage("Your conversation was saved, but the existing draft could not be refreshed.");
+        }
+        if (sessionIdRef.current !== submittedSessionId) return;
+      }
       const assistantMessage = typeof data.assistant_reply === "string" ? data.assistant_reply.trim() : "";
       if (assistantMessage) {
         setConversationMessages(current => [...current, {
@@ -508,11 +808,22 @@ export default function VoiceOnboarding({
       } else {
         setVoiceMessage("Your answer was saved, but no reply was returned. You can continue or resume this session later.");
       }
+      retryTurnRef.current = null;
+      if (discoveryComplete && data.profile_ready) {
+        void createAgent(data.profile);
+      } else if (data.configuration_error) {
+        setVoiceMessage(data.configuration_error);
+      }
     } catch (error) {
-      setVoiceMessage(error instanceof Error ? error.message : "This turn could not be processed.");
+      if (sessionIdRef.current === submittedSessionId) {
+        setTextMessage(normalizedText);
+        setVoiceMessage(error instanceof Error ? error.message : "This turn could not be processed.");
+      }
     } finally {
-      turnInFlightRef.current = false;
-      setIsProcessing(false);
+      if (sessionIdRef.current === submittedSessionId) {
+        turnInFlightRef.current = false;
+        setIsProcessing(false);
+      }
     }
   };
 
@@ -527,7 +838,7 @@ export default function VoiceOnboarding({
     for (const file of Array.from(files)) {
       const extension = file.name.toLowerCase().split(".").pop();
       if (!["pdf", "doc", "docx"].includes(extension || "")) {
-        setVoiceMessage("Only PDF and Word documents are supported.");
+        setVoiceMessage("Attach a PDF, DOC, or DOCX file.");
         continue;
       }
       if (file.size > MAX_DOCUMENT_SIZE_BYTES) {
@@ -547,7 +858,7 @@ export default function VoiceOnboarding({
           processed: Boolean(data.processed),
         }]);
         setVoiceMessage(data.processed
-          ? `${file.name} added to the onboarding context.`
+          ? `${file.name} is available as reference for this onboarding session only; it is not connected as agent knowledge.`
           : `${file.name} is stored for this session; its text could not be extracted.`);
       } catch (error) {
         setVoiceMessage(error instanceof Error ? error.message : "The document could not be uploaded.");
@@ -584,7 +895,9 @@ export default function VoiceOnboarding({
 
   useEffect(() => {
     const conversation = conversationRef.current;
-    if (conversation) conversation.scrollTop = conversation.scrollHeight;
+    if (conversation && conversationNearBottomRef.current) {
+      conversation.scrollTop = conversation.scrollHeight;
+    }
   }, [conversationMessages, transcript, isProcessing]);
 
   useEffect(() => {
@@ -605,7 +918,12 @@ export default function VoiceOnboarding({
       try {
         const data = await onboardingRequest(`/sessions/${sessionId}`);
         if (active) {
-          setProfile(data.profile);
+          if (!pendingSummarySavesRef.current.size) {
+            setCurrentProfile(data.profile, data.configuration_progress);
+          }
+          setDiscoveryFinished(Boolean(data.discovery_finished ?? data.profile?.discovery_finished));
+          setProfileReady(Boolean(data.profile_ready));
+          setConfigurationGenerated(Boolean(data.configuration_generated));
           setCompletionRecorded(Boolean(data.completion_recorded));
           setResearch(data.research || []);
           setAssociatedAgentId(data.agent_id || null);
@@ -662,7 +980,7 @@ export default function VoiceOnboarding({
       if (endedRef.current || !activeRef.current) return;
       if (transcriptRef.current) {
         setTranscript(transcriptRef.current);
-        setVoiceMessage("Processing your latest turn...");
+        setVoiceMessage("Working on your answer...");
         const turn = transcriptRef.current;
         void submitTurn(turn);
       } else if (!recognitionErrorRef.current) {
@@ -690,9 +1008,98 @@ export default function VoiceOnboarding({
     setVoiceMessage("Session ended. Your saved onboarding profile remains available.");
   };
 
+  const resumeConversation = () => {
+    endedRef.current = false;
+    setIsEnded(false);
+    setVoiceMessage("Conversation resumed. Continue when you are ready.");
+  };
+
   return (
-    <main className="min-h-[calc(100vh-3.5rem)] bg-background px-0 py-0 text-foreground sm:px-5 sm:py-5" style={{ fontFamily: "DM Sans, sans-serif" }}>
-      <section className="mx-auto flex min-h-[calc(100vh-3.5rem)] w-full max-w-3xl flex-col overflow-hidden bg-card shadow-sm sm:min-h-[calc(100vh-6rem)] sm:rounded-xl sm:border sm:border-border">
+    <main className="min-h-[calc(100vh-3.5rem)] bg-background px-0 py-0 text-foreground sm:px-5 sm:py-5 xl:h-full xl:min-h-0 xl:overflow-hidden" style={{ fontFamily: "DM Sans, sans-serif" }}>
+      <div className="mx-auto grid w-full min-w-0 max-w-[90rem] grid-cols-1 items-start gap-4 px-3 py-3 sm:px-5 sm:py-5 xl:h-full xl:min-h-0 xl:grid-rows-[minmax(0,1fr)] xl:items-stretch xl:overflow-hidden xl:grid-cols-[minmax(13rem,1fr)_minmax(0,46rem)_minmax(13rem,1fr)]">
+        {consented && (
+          <aside className="order-2 min-w-0 space-y-3 xl:order-1 xl:min-h-0" aria-label="Agent creation progress">
+            <section className="min-w-0 rounded-lg border border-[#42617d] bg-[#17283b] p-4 shadow-[0_10px_28px_rgba(0,0,0,0.3)] sm:p-5">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="min-w-0 text-sm font-semibold text-[#f1f5f9]">Information collected</h2>
+                <span className="shrink-0 text-sm font-semibold text-[#a5d8ff]">{agentProgress}%</span>
+              </div>
+              <div
+                className="mt-3 h-2 overflow-hidden rounded-full bg-[#344a61]"
+                role="progressbar"
+                aria-label="Profile information collected"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={agentProgress}
+              >
+                <div className="h-full rounded-full bg-[#38bdf8] transition-[width] duration-300" style={{ width: `${agentProgress}%` }} />
+              </div>
+              <p className="mt-2 text-xs leading-5 text-[#c5d3e2]">
+                {!profile?.agent_purpose || !profile.agent_responsibilities.length
+                  ? "Tell us what your assistant should help with and what it should do. Other details are optional."
+                  : profile.conflicts.length > 0 || profile.unresolved_questions.length
+                    ? "A few details need to be cleared up before your profile is ready to review."
+                    : completionRecorded
+                      ? "Your agent configuration is ready for review. It has not been tested or published."
+                      : profileReady
+                        ? "Your profile is ready. Preparing the agent configuration for review."
+                      : discoveryFinished
+                        ? "Discovery is complete, but required details still need clarification before review."
+                        : "Keep sharing what matters. You can skip questions that do not apply."}
+              </p>
+            </section>
+
+            <section className="min-w-0 rounded-lg border border-[#52617a] bg-[#202b3d] p-4 shadow-[0_10px_28px_rgba(0,0,0,0.3)] sm:p-5" aria-live="polite">
+              {profileReady ? (
+                <>
+                  <h3 className="break-words text-sm font-semibold leading-5 text-[#f1f5f9]">
+                    Your profile is ready to review.
+                  </h3>
+                  <p className="mt-1 text-xs leading-5 text-[#c5d3e2]">Review and save a draft first. Testing and publishing happen afterward; publishing does not connect a phone.</p>
+                  {testInvitationContinued && (
+                    <p className="mt-2 text-xs leading-5 text-[#c5d3e2]">This invitation will stay here while you continue refining the configuration.</p>
+                  )}
+                  <div className="mt-3 flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void createAgent()}
+                      disabled={!sessionId || isCreatingAgent}
+                      className="break-words rounded-md bg-[#2563a6] px-3 py-2 text-left text-xs font-semibold text-white shadow-sm hover:bg-[#1d4f87] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isCreatingAgent
+                        ? configurationGenerated ? "Saving draft..." : "Generating agent info..."
+                        : "Review profile and choose a voice"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void testCurrentAgent()}
+                      disabled={!sessionId || isStartingTest || isCreatingAgent}
+                      className="break-words rounded-md border border-[#71839a] bg-[#29364a] px-3 py-2 text-left text-xs font-medium text-[#f1f5f9] hover:bg-[#34445b] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isStartingTest
+                        ? configurationGenerated ? "Saving draft and opening Agent Review..." : "Generating agent info..."
+                        : "Save draft and open Agent Review"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTestInvitationContinued(true)}
+                      className="break-words rounded-md border border-[#71839a] bg-[#29364a] px-3 py-2 text-left text-xs font-medium text-[#f1f5f9] hover:bg-[#34445b]"
+                    >
+                      Continue conversation
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <h3 className="break-words text-sm font-semibold leading-5 text-[#f1f5f9]">Keep describing your assistant</h3>
+                  <p className="mt-1 text-xs leading-5 text-[#c5d3e2]">When the profile is ready, you can review it, save a draft, and choose how to test it.</p>
+                </>
+              )}
+            </section>
+          </aside>
+        )}
+
+        <section className="order-1 mx-auto flex h-[calc(100dvh-9rem)] min-h-[18rem] w-full min-w-0 max-w-3xl flex-col overflow-hidden bg-card shadow-sm sm:rounded-xl sm:border sm:border-border xl:order-2 xl:h-full xl:min-h-0">
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[#1e3a8a] bg-[#172554] px-4 py-3 text-white sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <img src="/favicon.svg" alt="VoxAgent" className="h-11 w-11 shrink-0 rounded-full bg-white object-contain" />
@@ -700,7 +1107,7 @@ export default function VoiceOnboarding({
               <h1 className="truncate text-base font-semibold text-white sm:text-lg" style={{ fontFamily: "Outfit, sans-serif" }}>
                 VoxAgent
               </h1>
-              <p className="text-xs text-blue-100/80">{isStarting ? "Starting your conversation" : sessionId ? "Configure your agent" : "Design an agent for your needs"}</p>
+              <p className="text-xs text-blue-100/80">{isStarting ? "Starting your conversation" : sessionId ? "Tell us what you want your assistant to do" : "Create an assistant for your needs"}</p>
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2 sm:gap-4">
@@ -725,7 +1132,7 @@ export default function VoiceOnboarding({
             </div>
             <div className="flex items-center gap-2 text-xs text-blue-100" role="status">
               {isStarting || isProcessing ? <span className="h-2 w-2 animate-pulse rounded-full bg-chart-5" /> : <span className={`h-2 w-2 rounded-full ${sessionId && !isEnded ? "bg-blue-300" : "bg-blue-100/50"}`} />}
-              <span className="hidden text-[11px] sm:inline sm:text-xs">{isStarting ? "Starting" : isProcessing ? "Updating" : isListening ? "Listening" : isSpeaking ? "Speaking" : isEnded ? "Ended" : sessionId ? "Active" : "Not connected"}</span>
+              <span className="hidden text-[11px] sm:inline sm:text-xs">{isStarting ? "Starting" : isProcessing ? "Working" : isListening ? "Listening" : isSpeaking ? "Speaking" : isEnded ? "Ended" : sessionId ? "Not listening" : "Not connected"}</span>
             </div>
           </div>
         </header>
@@ -734,7 +1141,13 @@ export default function VoiceOnboarding({
           {consented && (
             <div
               ref={conversationRef}
-              className="min-h-[18rem] flex-1 space-y-3 overflow-y-auto bg-[#efeae2] px-3 py-5 sm:px-7 sm:py-7"
+              onScroll={event => {
+                const conversation = event.currentTarget;
+                conversationNearBottomRef.current = conversation.scrollHeight
+                  - conversation.scrollTop
+                  - conversation.clientHeight <= 80;
+              }}
+              className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain bg-[#efeae2] px-3 py-5 sm:px-7 sm:py-7"
               aria-live="polite"
               aria-label="Conversation"
             >
@@ -751,7 +1164,7 @@ export default function VoiceOnboarding({
                         ? "rounded-tr-sm border-[#bfdbfe] bg-[#dbeafe] text-[#172554]"
                         : "rounded-tl-sm border-white bg-white text-[#172554]"}`}
                     >
-                      <p className="whitespace-pre-wrap break-words text-sm leading-6">{message.content}</p>
+                      <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-6">{message.content}</p>
                       <p className="mt-1 text-right text-[10px] text-slate-600">
                         {[message.role === "assistant" ? "VoxAgent" : "", message.sentAt
                           ? new Date(message.sentAt).toLocaleString([], { dateStyle: "short", timeStyle: "short" })
@@ -787,14 +1200,14 @@ export default function VoiceOnboarding({
 
               {transcript && (
                 <div className="ml-auto w-fit max-w-[88%] rounded-xl rounded-tr-sm border border-[#bfdbfe] bg-[#dbeafe] px-3.5 py-2.5 opacity-80 shadow-sm sm:max-w-[75%] sm:px-4">
-                  <p className="whitespace-pre-wrap break-words text-sm leading-6 text-[#172554]">{transcript}</p>
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-6 text-[#172554]">{transcript}</p>
                   <p className="mt-1 text-right text-[10px] text-slate-600">Listening</p>
                 </div>
               )}
 
               {isProcessing && (
                 <div className="mr-auto w-fit rounded-xl rounded-tl-sm border border-white bg-white px-4 py-3 text-xs text-slate-600 shadow-sm" role="status">
-                  The council is deciding your fate...
+                  Working on your answer...
                 </div>
               )}
             </div>
@@ -835,7 +1248,7 @@ export default function VoiceOnboarding({
                   disabled={!sessionId || isEnded || isProcessing || isListening}
                   placeholder="Type a message"
                   aria-label="Type a message"
-                  className="max-h-32 min-h-12 min-w-0 flex-1 resize-y bg-transparent px-2 py-3 text-sm leading-5 text-[#172554] outline-none placeholder:text-[#64748b] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="max-h-32 min-h-12 min-w-0 flex-1 resize-none bg-transparent px-2 py-3 text-sm leading-5 text-[#172554] outline-none placeholder:text-[#64748b] disabled:cursor-not-allowed disabled:opacity-50"
                 />
                 </div>
                 <button
@@ -858,6 +1271,18 @@ export default function VoiceOnboarding({
                   <Send className="h-4 w-4" aria-hidden="true" />
                 </button>
               </form>
+              <p className="mt-2 px-2 text-xs leading-5 text-[#64748b]" role="status" aria-live="polite">
+                {isListening
+                  ? "Listening now. Select the microphone again when you are done."
+                  : isProcessing
+                    ? "Working on your answer..."
+                    : isSpeaking
+                      ? "Speaking your answer..."
+                      : "Select the microphone before speaking, or type your answer below."}
+              </p>
+              <p className="mt-1 px-2 text-xs leading-5 text-[#64748b]">
+                PDF and DOCX text can be used as reference during onboarding only. DOC files may be uploaded, but their text cannot be read. Documents do not become permanent assistant knowledge.
+              </p>
               {uploadedDocuments.length > 0 && (
                 <p className="mt-2 truncate px-2 text-xs text-[#64748b]" title={uploadedDocuments.map(document => document.filename).join(", ")}>
                   {uploadedDocuments.map(document => document.filename).join(" · ")}
@@ -868,15 +1293,17 @@ export default function VoiceOnboarding({
 
             {consented && (
               <>
-                {profile && completionRecorded && (
-                  <div className="mx-3 mb-4 rounded-lg border border-[#93c5fd] bg-[#dbeeff] px-4 py-3 sm:mx-5">
+                {profile && profileReady && (
+                  <div className="mx-3 mb-4 shrink-0 rounded-lg border border-[#93c5fd] bg-[#dbeeff] px-4 py-3 sm:mx-5">
                     <button
                       type="button"
                       onClick={() => void createAgent()}
-                      disabled={isCreatingAgent || (!completionRecorded && !associatedAgentId)}
+                      disabled={isCreatingAgent || !sessionId}
                       className="rounded-md bg-[#0284c7] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#0369a1] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0284c7] focus-visible:ring-offset-2 focus-visible:ring-offset-[#dbeeff] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      {isCreatingAgent ? "Preparing agent..." : associatedAgentId ? "Save profile and choose voice" : "Confirm profile and choose voice"}
+                      {isCreatingAgent
+                        ? configurationGenerated ? "Saving draft..." : "Generating agent info..."
+                        : "Review profile and choose a voice"}
                     </button>
                   </div>
                 )}
@@ -884,7 +1311,7 @@ export default function VoiceOnboarding({
               </>
             )}
 
-            <div className="flex flex-col items-center gap-3 border-t border-[#d6d3d1] bg-[#f8fafc] px-4 py-4">
+            <div className="shrink-0 flex flex-col items-center gap-3 border-t border-[#d6d3d1] bg-[#f8fafc] px-4 py-4">
               <p aria-live="polite" className={`min-h-5 text-center text-sm ${voiceMessage && /failed|unavailable|could not|denied|error|expired/i.test(voiceMessage) ? "text-[#b91c1c]" : "text-[#475569]"}`}>
                 {voiceMessage || (!Recognition
                   ? "Speech recognition is not supported here. You can type instead."
@@ -898,6 +1325,25 @@ export default function VoiceOnboarding({
               </p>
               {consented && mode === "voice" && (
                 <div className="flex flex-wrap items-center justify-center gap-3">
+                  {isEnded && !profileReady && (
+                    <button
+                      type="button"
+                      onClick={resumeConversation}
+                      className="flex h-10 items-center rounded-full border border-[#bfdbfe] bg-white px-4 text-sm font-medium text-[#1d4ed8] transition-colors hover:bg-[#eff6ff]"
+                    >
+                      Resume conversation
+                    </button>
+                  )}
+                  {isEnded && profileReady && (
+                    <button
+                      type="button"
+                      onClick={() => void createAgent()}
+                      disabled={isCreatingAgent}
+                      className="flex h-10 items-center rounded-full bg-[#1d4ed8] px-4 text-sm font-medium text-white transition-colors hover:bg-[#1e40af] disabled:opacity-50"
+                    >
+                      {isCreatingAgent ? "Saving draft..." : "Retry review and voice selection"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={replayAssistantReply}
@@ -921,7 +1367,67 @@ export default function VoiceOnboarding({
               )}
             </div>
         </div>
-      </section>
+        </section>
+
+        {consented && (
+          <aside className="order-3 min-w-0 xl:order-3 xl:min-h-0" aria-label="Agent Summary">
+            <section className="min-w-0 rounded-lg border border-[#476b62] bg-[#1a302f] p-4 shadow-[0_10px_28px_rgba(0,0,0,0.3)] sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#f0fdfa]">Agent Summary</h2>
+                <span className="max-w-full text-right text-[11px] leading-4 text-[#b8d5ca]" role="status">
+                  {isProcessing ? "Updating from your answer" : "Current summary"}
+                </span>
+              </div>
+              <div className={`mt-3 min-w-0 space-y-4 ${isProcessing ? "opacity-60" : ""}`} aria-live="polite">
+                {summarySections.map((section, index) => (
+                  <section key={section.title} className={index ? "border-t border-[#476b62] pt-3" : ""}>
+                    <h3 className="mb-2 text-xs font-semibold text-[#b8d5ca]">{section.title}</h3>
+                    <div className="space-y-3">
+                      {section.fields.map(row => {
+                        const rawValue = agentFields[row.field];
+                        const value = Array.isArray(rawValue) ? rawValue.join("\n") : rawValue || "";
+                        const multiline = [
+                          "description", "goals", "businessContext", "systemInstructions", "allowedTopics",
+                          "restrictedTopics", "escalationRules", "humanHandoffConditions",
+                        ].includes(row.field);
+                        const source = profile?.agent_configuration_provenance?.[row.field]?.source;
+                        const placeholder = source === "not_applicable" ? "Not needed for this assistant" : "Not specified yet";
+                        return (
+                          <label key={row.field} className="block min-w-0">
+                            <span className="text-xs font-medium text-[#b8d5ca]">{row.label}</span>
+                            {multiline ? (
+                              <textarea
+                                rows={row.field === "systemInstructions" || row.field === "businessContext" ? 3 : 2}
+                                value={value}
+                                placeholder={placeholder}
+                                disabled={isProcessing || isStarting || isCreatingAgent}
+                                onChange={event => {
+                                  editSummaryField(row.field, event.target.value);
+                                }}
+                                onBlur={event => void updateSummaryField(row.field, event.target.value)}
+                                className="mt-1 block w-full resize-y rounded border border-[#476b62] bg-[#132624] px-2 py-1.5 text-sm leading-5 text-[#f0fdfa] outline-none placeholder:text-[#77918a] focus:border-[#86b7a4] disabled:opacity-60"
+                              />
+                            ) : (
+                              <input
+                                value={value}
+                                placeholder={placeholder}
+                                disabled={isProcessing || isStarting || isCreatingAgent}
+                                onChange={event => editSummaryField(row.field, event.target.value)}
+                                onBlur={event => void updateSummaryField(row.field, event.target.value)}
+                                className="mt-1 block w-full min-w-0 rounded border border-[#476b62] bg-[#132624] px-2 py-1.5 text-sm leading-5 text-[#f0fdfa] outline-none placeholder:text-[#77918a] focus:border-[#86b7a4] disabled:opacity-60"
+                              />
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            </section>
+          </aside>
+        )}
+      </div>
     </main>
   );
 }

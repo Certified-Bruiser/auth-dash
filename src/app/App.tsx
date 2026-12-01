@@ -5,6 +5,7 @@ import VoiceOnboarding, {
   listProfileFields,
   type AgentFields,
   type BusinessProfile,
+  type InteractionMode,
 } from "./VoiceOnboarding.tsx";
 import {
   Dialog,
@@ -30,10 +31,12 @@ import {
 
 type AgentStatus = "draft" | "testing" | "published";
 type View = "dashboard" | "wizard" | "voice-onboarding" | "voice-test" | "use-agent";
+type EditableProfileField = typeof editableProfileFields[number];
 
 interface Agent {
   id: string;
   onboarding_session_id?: string | null;
+  logoDataUrl?: string;
   name: string;
   description: string;
   agentType: string;
@@ -53,6 +56,7 @@ interface Agent {
 }
 
 interface AgentForm {
+  logoDataUrl?: string;
   name: string;
   description: string;
   agentType: string;
@@ -474,7 +478,7 @@ const defaultForm: AgentForm = {
   systemInstructions: "",
   personality: "friendly", tone: "warm", conversationStyle: "conversational", goals: "",
   sttProvider: "sarvam", sttModel: "saaras:v3",
-  llmProvider: "perplexity", llmModel: "sonar", llmTemperature: 0.7, llmMaxTokens: 512,
+  llmProvider: "deepseek", llmModel: "deepseek-flash", llmTemperature: 0.7, llmMaxTokens: 512,
   ttsProvider: "sarvam", ttsModel: "bulbul:v3",
   voice: "rahul", language: "en", accent: "american", speakingSpeed: 1.0, pitch: 0, voiceStyle: "conversational",
   knowledgeSources: [],
@@ -490,7 +494,7 @@ const defaultForm: AgentForm = {
 };
 
 function voiceAgentForm(fields: AgentFields): AgentForm {
-  const identity = fields.name || "Voice Agent";
+  const identity = fields.name || "New agent";
   const defaultInstructions = [
     `You are ${identity}.`,
     fields.purpose ? `Your purpose is: ${fields.purpose}.` : "",
@@ -505,14 +509,17 @@ function voiceAgentForm(fields: AgentFields): AgentForm {
     ...defaultForm,
     name: identity,
     description: fields.description,
-    llmProvider: "deepseek",
-    llmModel: "deepseek-flash",
+    agentType: "custom",
     purpose: fields.purpose,
     businessContext: fields.businessContext,
     goals: fields.goals,
-    tone: fields.tone || defaultForm.tone,
-    language: fields.language || defaultForm.language,
+    personality: fields.personality || "",
+    tone: fields.tone,
+    language: fields.language,
     systemInstructions: fields.systemInstructions || defaultInstructions,
+    greeting: defaultForm.greeting,
+    fallbackMessage: defaultForm.fallbackMessage,
+    endMessage: "Thanks for talking with me. Goodbye.",
     allowedTopics: fields.allowedTopics || defaultForm.allowedTopics,
     restrictedTopics: fields.restrictedTopics || defaultForm.restrictedTopics,
     escalationRules: fields.escalationRules || defaultForm.escalationRules,
@@ -575,7 +582,10 @@ function IntegrateAgentModal({
         method: "POST",
         accessToken,
       });
-      setIntegration(data);
+      setIntegration({
+        ...data,
+        websocket_url: `${WS_BASE_URL}/api/v1/ws/agents/${agent.id}`,
+      });
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Integration creation failed");
     } finally {
@@ -613,7 +623,7 @@ function IntegrateAgentModal({
         <div className="flex items-center gap-3 px-5 py-4 border-b border-[rgba(99,102,241,0.12)]">
           <Radio className="w-4 h-4 text-[#22c55e]" />
           <div>
-            <h2 id="integrate-agent-title" className="text-base font-semibold text-[#e2e4ef]">Integrate Agent</h2>
+            <h2 id="integrate-agent-title" className="text-base font-semibold text-[#e2e4ef]">Connect to another app</h2>
             <p className="text-xs text-[#636680] mt-0.5">{agent.name}</p>
           </div>
           <button onClick={onClose} className="ml-auto text-[#636680] hover:text-[#e2e4ef]" aria-label="Close integration dialog">
@@ -621,22 +631,34 @@ function IntegrateAgentModal({
           </button>
         </div>
         <div className="p-5 space-y-4">
-          {loading && <p className="text-sm text-[#b4b8cc]">Creating WebSocket integration...</p>}
+          {loading && <p className="text-sm text-[#b4b8cc]">Preparing the app connection...</p>}
           {error && <p role="alert" className="text-sm text-[#ef4444]">{error}</p>}
+          <p className="text-sm leading-6 text-[#b4b8cc]">
+            Publishing does not connect your assistant to a phone. This connection is for a custom app; phone calls need a separate phone service and setup.
+          </p>
           {!integration && !loading && (
             <button
               onClick={() => void createIntegration()}
               className="flex items-center gap-2 rounded-md bg-[#6366f1] px-3 py-2 text-sm font-medium text-white hover:bg-[#4f46e5]"
             >
-              <Radio className="w-4 h-4" /> Create WebSocket integration
+              <Radio className="w-4 h-4" /> Set up app connection
             </button>
           )}
           {integration && (
             <>
-              <div>
-                <p className="text-xs text-[#636680] mb-1">WebSocket URL</p>
-                <code className="block break-all rounded-md bg-[#07090f] px-3 py-2 text-xs text-[#b4b8cc]">{integration.websocket_url}</code>
-              </div>
+              {integration.websocket_url ? (
+                <div>
+                  <p className="text-xs text-[#636680] mb-1">App connection address</p>
+                  <code className="block break-all rounded-md bg-[#07090f] px-3 py-2 text-xs text-[#b4b8cc]">{integration.websocket_url}</code>
+                </div>
+              ) : (
+                <p role="status" className="text-sm text-[#fbbf24]">
+                  A public connection address is not configured, so no usable address is available yet. Phone connection also requires separate setup.
+                </p>
+              )}
+              <p className="text-xs leading-5 text-[#8b8da3]">
+                Connect from your app&apos;s server-side WebSocket client using the generated credential in an <code>Authorization: Bearer</code> header.
+              </p>
               <div>
                 <p className="text-xs text-[#636680] mb-1">Integration ID</p>
                 <code className="block break-all rounded-md bg-[#07090f] px-3 py-2 text-xs text-[#b4b8cc]">{integration.id}</code>
@@ -651,7 +673,7 @@ function IntegrateAgentModal({
               </button>
               {credential && (
                 <div>
-                  <p className="text-xs text-[#636680] mb-1">Credential</p>
+                  <p className="text-xs text-[#636680] mb-1">App connection credential</p>
                   <div className="flex gap-2">
                     <code className="min-w-0 flex-1 break-all rounded-md bg-[#07090f] px-3 py-2 text-xs text-[#b4b8cc]">{credential}</code>
                     <button onClick={() => void copyCredential()} className="flex shrink-0 items-center gap-1 rounded-md border border-[rgba(99,102,241,0.2)] px-3 py-2 text-xs text-[#b4b8cc] hover:text-white">
@@ -678,15 +700,61 @@ function mapAgent(data: any): Agent {
   } as Agent;
 }
 
+function generateAgentLogoDataUrl(agentId: string, form: AgentForm, regenerationSeed = "") {
+  const seed = [
+    agentId,
+    regenerationSeed,
+    form.name,
+    form.purpose,
+    form.description,
+    form.personality,
+    form.tone,
+    form.goals,
+    form.agentType,
+    form.voiceStyle,
+  ].join("|");
+  let hash = 2166136261;
+  for (const character of seed) {
+    hash ^= character.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  hash >>>= 0;
+
+  const hue = hash % 360;
+  const accentHue = (hue + 55 + ((hash >>> 8) % 95)) % 360;
+  const letter = Array.from(form.name.trim())[0] || "A";
+  const safeLetter = letter.replace(/[&<>"']/g, character => {
+    const entities: Record<string, string> = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&apos;",
+    };
+    return entities[character] || character;
+  });
+  const motif = hash % 3;
+  const emblem = motif === 0
+    ? `<circle cx="48" cy="48" r="24" fill="none" stroke="hsl(${accentHue} 88% 78%)" stroke-width="3"/><path d="M48 30v36M30 48h36" stroke="white" stroke-width="4" stroke-linecap="round"/>`
+    : motif === 1
+      ? `<path d="M48 22 70 48 48 74 26 48Z" fill="none" stroke="hsl(${accentHue} 88% 78%)" stroke-width="4"/><circle cx="48" cy="48" r="8" fill="white"/>`
+      : `<path d="M25 54c10-25 20 25 30 0s15-12 20-20" fill="none" stroke="hsl(${accentHue} 88% 78%)" stroke-width="5" stroke-linecap="round"/><circle cx="26" cy="54" r="4" fill="white"/><circle cx="75" cy="34" r="4" fill="white"/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="hsl(${hue} 72% 38%)"/><stop offset="1" stop-color="hsl(${accentHue} 76% 24%)"/></linearGradient></defs><rect width="96" height="96" rx="22" fill="url(#g)"/><circle cx="48" cy="48" r="39" fill="none" stroke="white" stroke-opacity=".2"/><g>${emblem}</g><text x="48" y="87" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="white" fill-opacity=".92">${safeLetter}</text></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 function formFromAgent(agent: Agent): AgentForm {
   const restored = { ...defaultForm };
   const configured = agent as Agent & Partial<AgentForm>;
+  restored.logoDataUrl = configured.logoDataUrl;
   for (const field of Object.keys(defaultForm) as (keyof AgentForm)[]) {
     if (configured[field] !== undefined) {
       (restored as Record<keyof AgentForm, AgentForm[keyof AgentForm]>)[field] =
         configured[field] as AgentForm[keyof AgentForm];
     }
   }
+  restored.allowedTopics = Array.isArray(configured.allowedTopics) ? configured.allowedTopics : [];
+  restored.restrictedTopics = Array.isArray(configured.restrictedTopics) ? configured.restrictedTopics : [];
   return restored;
 }
 
@@ -1696,13 +1764,15 @@ function SecurityStep({ form, onChange, onGenerate }: StepProps) {
   );
 }
 
-function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, allowImageAttachments = false, active = true }: {
+function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, allowImageAttachments = false, active = true, interactionMode, onInteractionModeChange }: {
   form: AgentForm;
   agentId?: string;
   accessToken: string;
   showConfiguredGreeting?: boolean;
   allowImageAttachments?: boolean;
   active?: boolean;
+  interactionMode?: InteractionMode;
+  onInteractionModeChange?: (mode: InteractionMode) => void;
 }) {
   const [messages, setMessages] = useState<TestMessage[]>([]);
   const [input, setInput] = useState("");
@@ -1755,7 +1825,7 @@ function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, a
     setRecordingError("");
     setIsProcessing(true);
     if (!agentId) {
-      setMessages(prev => [...prev, { id: (Date.now() + 1).toString(), role: "agent", content: "Save and publish this agent before testing it.", timestamp: new Date().toISOString() }]);
+      setMessages(prev => [...prev, { id: (Date.now() + 1).toString(), role: "agent", content: "Save this draft before testing it.", timestamp: new Date().toISOString() }]);
       setIsProcessing(false);
       return;
     }
@@ -1767,6 +1837,7 @@ function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, a
           agent_id: agentId,
           message,
           history,
+          ...(interactionMode ? { interaction_mode: interactionMode } : {}),
           images: await Promise.all(selectedImages.map(async ({ file }) => ({
             mime_type: file.type,
             data: await fileToBase64(file),
@@ -1874,7 +1945,7 @@ function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, a
       <section className="mx-auto flex min-h-[calc(100vh-3.5rem)] w-full max-w-5xl flex-col overflow-hidden bg-card shadow-sm sm:min-h-[calc(100vh-6rem)] sm:rounded-xl sm:border sm:border-border">
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[#1e3a8a] bg-[#172554] px-4 py-3 text-white sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
-            <img src="/favicon.svg" alt="VoxAgent" className="h-11 w-11 shrink-0 rounded-full bg-white object-contain" />
+            <img src={form.logoDataUrl || "/favicon.svg"} alt={form.logoDataUrl ? `${form.name} logo` : "VoxAgent"} className="h-11 w-11 shrink-0 rounded-full bg-white object-contain" />
             <div className="min-w-0">
               <h2 className="truncate text-base font-semibold text-white sm:text-lg" style={{ fontFamily: "Outfit, sans-serif" }}>VoxAgent</h2>
               <p className="truncate text-xs text-blue-100/80">{form.name || "Agent testing"}</p>
@@ -1885,6 +1956,25 @@ function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, a
             <span className={isRecording ? "text-[11px] sm:text-xs" : "hidden text-[11px] sm:inline sm:text-xs"}>{isRecording ? "Listening" : isProcessing ? "Responding" : sessionActive ? "Active" : "Ready"}</span>
           </div>
         </header>
+
+        {interactionMode && onInteractionModeChange && (
+          <div className="flex justify-end border-b border-border bg-card px-3 py-2 sm:px-5">
+            <div className="inline-flex rounded-md border border-border p-1" role="group" aria-label="Interaction mode">
+              {(["voice", "chat"] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={interactionMode === mode}
+                  disabled={isProcessing}
+                  onClick={() => onInteractionModeChange(mode)}
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium capitalize disabled:opacity-40 ${interactionMode === mode ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="flex min-h-0 flex-1 flex-col">
         {!sessionActive ? (
@@ -1898,7 +1988,7 @@ function TestStep({ form, agentId, accessToken, showConfiguredGreeting = true, a
             <div className="min-h-[18rem] flex-1 space-y-3 overflow-y-auto bg-[#efeae2] px-3 py-5 sm:px-7 sm:py-7" aria-live="polite" aria-label="Conversation">
               {messages.map(msg => (
                 <div key={msg.id} className={`flex items-start gap-2 ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
-                  {msg.role === "agent" && <img src="/favicon.svg" alt="" className="mt-1 h-7 w-7 shrink-0 rounded-full bg-[#dbeafe] object-contain" />}
+                  {msg.role === "agent" && <img src={form.logoDataUrl || "/favicon.svg"} alt="" className="mt-1 h-7 w-7 shrink-0 rounded-full bg-[#dbeafe] object-contain" />}
                   <div className={`w-fit max-w-[88%] rounded-xl border px-3.5 py-2.5 shadow-sm sm:max-w-[75%] sm:px-4 ${msg.role === "user"
                     ? "rounded-tr-sm border-[#bfdbfe] bg-[#dbeafe] text-[#172554]"
                     : "rounded-tl-sm border-white bg-white text-[#172554]"}`}>
@@ -2066,7 +2156,7 @@ function VoiceSelectionStep({
           })}
         </div>
       )}
-      <p className="text-xs text-[#636680]">Voice preview is available in the tester after saving this choice.</p>
+      <p className="text-xs text-[#636680]">Continuing saves a draft and opens the tester. It does not publish the assistant or connect it to a phone.</p>
       {error && <p role="alert" className="text-sm text-[#f87171]">{error}</p>}
       <button
         type="button"
@@ -2074,7 +2164,7 @@ function VoiceSelectionStep({
         disabled={!selected || saving}
         className="rounded-md bg-[#0284c7] px-4 py-2 text-sm font-medium text-white hover:bg-[#0369a1] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        {saving ? "Saving voice..." : "Save voice and test agent"}
+        {saving ? "Saving draft..." : "Save draft and continue to testing"}
       </button>
     </section>
   );
@@ -2084,6 +2174,10 @@ function VoiceAgentWorkspace({
   agent,
   profile: initialProfile,
   sessionId,
+  startInTesting,
+  openReviewOnMount,
+  interactionMode,
+  onInteractionModeChange,
   active,
   accessToken,
   providerCatalog,
@@ -2091,10 +2185,15 @@ function VoiceAgentWorkspace({
   onReviewConversation,
   onSave,
   onPublish,
+  onEnsureLogo,
 }: {
   agent: Agent;
   profile: BusinessProfile;
   sessionId: string;
+  startInTesting: boolean;
+  openReviewOnMount: boolean;
+  interactionMode: InteractionMode;
+  onInteractionModeChange: (mode: InteractionMode) => void;
   active: boolean;
   accessToken: string;
   providerCatalog: ProviderCatalog | null;
@@ -2107,11 +2206,12 @@ function VoiceAgentWorkspace({
     profile: BusinessProfile,
   ) => Promise<{ agent: Agent; profile: BusinessProfile }>;
   onPublish: (agent: Agent, form: AgentForm) => Promise<Agent>;
+  onEnsureLogo: (agent: Agent, form: AgentForm, regenerate?: boolean) => Promise<Agent>;
 }) {
   const [form, setForm] = useState(() => formFromAgent(agent));
   const [profile, setProfile] = useState(initialProfile);
-  const [stage, setStage] = useState<"voice-selection" | "testing">("voice-selection");
-  const [reviewOpen, setReviewOpen] = useState(false);
+  const [stage, setStage] = useState<"voice-selection" | "testing">(() => startInTesting ? "testing" : "voice-selection");
+  const [reviewOpen, setReviewOpen] = useState(openReviewOnMount);
   const [saving, setSaving] = useState(false);
   const [previewSaving, setPreviewSaving] = useState(false);
   const [voicePreviewOpen, setVoicePreviewOpen] = useState(false);
@@ -2119,7 +2219,31 @@ function VoiceAgentWorkspace({
   const [publishing, setPublishing] = useState(false);
   const [publishMessage, setPublishMessage] = useState("");
   const [publishSucceeded, setPublishSucceeded] = useState(false);
+  const [logoSaving, setLogoSaving] = useState(false);
+  const [logoError, setLogoError] = useState("");
   const publishInFlightRef = useRef(false);
+  const saveInFlightRef = useRef(false);
+
+  useEffect(() => {
+    if (stage !== "testing" || form.logoDataUrl || agent.logoDataUrl) return;
+    setLogoSaving(true);
+    setLogoError("");
+    void onEnsureLogo(agent, form).then(saved => {
+      setForm(formFromAgent(saved));
+    }).catch(() => {
+      setLogoError("Logo generation or saving failed. Testing is still available.");
+    }).finally(() => {
+      setLogoSaving(false);
+    });
+  }, [stage, agent.id, agent.logoDataUrl, form.logoDataUrl, onEnsureLogo]);
+
+  useEffect(() => {
+    if (agent.logoDataUrl) {
+      setForm(current => current.logoDataUrl === agent.logoDataUrl
+        ? current
+        : { ...current, logoDataUrl: agent.logoDataUrl });
+    }
+  }, [agent.logoDataUrl]);
 
   const updateProfile = (field: typeof editableProfileFields[number], value: string) => {
     setProfile(current => ({
@@ -2130,47 +2254,54 @@ function VoiceAgentWorkspace({
     } as BusinessProfile));
   };
   const updateConfiguration = (
-    field: "name" | "description" | "purpose" | "goals" | "tone" | "language" | "systemInstructions",
+    field: "name" | "description" | "purpose" | "goals" | "personality" | "tone" | "language" | "businessContext" | "escalationRules" | "humanHandoffConditions" | "greeting" | "fallbackMessage" | "endMessage" | "systemInstructions",
     value: string,
   ) => setForm(current => ({ ...current, [field]: value }));
 
   const saveReview = async () => {
+    if (saveInFlightRef.current || publishInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setError("");
     try {
       const saved = await onSave(sessionId, agent, form, profile);
       setForm(formFromAgent(saved.agent));
       setProfile(saved.profile);
+      if (openReviewOnMount) setStage("voice-selection");
       setReviewOpen(false);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Information could not be saved.");
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   };
 
   const publishAgent = async () => {
-    if (publishInFlightRef.current || agent.status === "published") return;
+    if (publishInFlightRef.current || saveInFlightRef.current || agent.status === "published") return;
     publishInFlightRef.current = true;
+    saveInFlightRef.current = true;
     setPublishing(true);
     setPublishMessage("");
     setPublishSucceeded(false);
     try {
       const publishedAgent = await onPublish(agent, form);
       setForm(formFromAgent(publishedAgent));
-      setPublishMessage("Agent published and available in your agent list.");
+      setPublishMessage("Published and added to your agent list. Publishing does not connect the assistant to a phone or another external channel.");
       setPublishSucceeded(true);
     } catch (publishError) {
       setPublishMessage(publishError instanceof Error ? publishError.message : "Agent could not be published.");
     } finally {
+      saveInFlightRef.current = false;
       publishInFlightRef.current = false;
       setPublishing(false);
     }
   };
 
   const republishAgent = async () => {
-    if (publishInFlightRef.current || agent.status !== "published") return;
+    if (publishInFlightRef.current || saveInFlightRef.current || agent.status !== "published") return;
     publishInFlightRef.current = true;
+    saveInFlightRef.current = true;
     setPublishing(true);
     setPublishMessage("");
     setPublishSucceeded(false);
@@ -2187,11 +2318,12 @@ function VoiceAgentWorkspace({
       }
       setForm(formFromAgent(saved.agent));
       setProfile(saved.profile);
-      setPublishMessage("Agent republished with the reviewed configuration.");
+      setPublishMessage("Published with the reviewed changes. This does not connect the assistant to a phone or another external channel.");
       setPublishSucceeded(true);
     } catch (publishError) {
       setPublishMessage(publishError instanceof Error ? publishError.message : "The reviewed agent could not be republished.");
     } finally {
+      saveInFlightRef.current = false;
       publishInFlightRef.current = false;
       setPublishing(false);
     }
@@ -2212,7 +2344,8 @@ function VoiceAgentWorkspace({
   };
 
   const continueToTesting = async () => {
-    if (saving) return;
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -2223,12 +2356,28 @@ function VoiceAgentWorkspace({
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "The selected voice could not be saved.");
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   };
 
+  const regenerateLogo = async () => {
+    if (logoSaving) return;
+    setLogoSaving(true);
+    setLogoError("");
+    try {
+      const saved = await onEnsureLogo(agent, form, true);
+      setForm(current => ({ ...current, logoDataUrl: saved.logoDataUrl }));
+    } catch {
+      setLogoError("Logo regeneration or saving failed. Your current agent configuration is unchanged.");
+    } finally {
+      setLogoSaving(false);
+    }
+  };
+
   const openVoicePreview = async () => {
-    if (previewSaving) return;
+    if (saveInFlightRef.current) return;
+    saveInFlightRef.current = true;
     setPreviewSaving(true);
     setError("");
     try {
@@ -2239,6 +2388,7 @@ function VoiceAgentWorkspace({
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "The agent configuration could not be saved for voice testing.");
     } finally {
+      saveInFlightRef.current = false;
       setPreviewSaving(false);
     }
   };
@@ -2288,8 +2438,13 @@ function VoiceAgentWorkspace({
             Agents
           </button>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-xl font-semibold text-[#e2e4ef]">{agent.name}</h1>
-            <p className="text-xs text-[#8b8da3]">{stage === "voice-selection" ? "Choose a voice" : "Agent testing"}</p>
+            <div className="flex min-w-0 items-center gap-3">
+              {form.logoDataUrl && <img src={form.logoDataUrl} alt={`${form.name} logo`} className="h-10 w-10 shrink-0 rounded-lg object-cover" />}
+              <div className="min-w-0">
+                <h1 className="truncate text-xl font-semibold text-[#e2e4ef]">{agent.name}</h1>
+                <p className="text-xs text-[#8b8da3]">{stage === "voice-selection" ? "Choose a voice" : "Agent testing"}</p>
+              </div>
+            </div>
           </div>
           <StatusBadge status={agent.status} />
           <button
@@ -2320,14 +2475,25 @@ function VoiceAgentWorkspace({
           )}
           <button
             type="button"
+            onClick={() => void regenerateLogo()}
+            disabled={stage !== "testing" || logoSaving}
+            aria-label={logoSaving ? "Saving agent logo" : "Regenerate agent logo"}
+            title={logoSaving ? "Saving agent logo" : "Regenerate agent logo"}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-[rgba(99,102,241,0.2)] text-[#b4b8cc] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <RefreshCw className={`h-4 w-4 ${logoSaving ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            type="button"
             onClick={() => { setError(""); setReviewOpen(value => !value); }}
             className="rounded-md bg-[#7357e8] px-4 py-2 text-sm font-medium text-white hover:bg-[#6448d5]"
           >
-            {reviewOpen ? "Back to testing" : "Edit Configuration"}
+            {reviewOpen ? "Back to voice selection" : "Review Agent Info"}
           </button>
         </header>
 
         {error && <p role="alert" className="mb-4 text-sm text-[#f87171]">{error}</p>}
+        {logoError && <p role="status" className="mb-4 text-sm text-[#fbbf24]">{logoError}</p>}
         {publishMessage && (
           <p role={publishSucceeded ? "status" : "alert"} className={`mb-4 text-sm ${publishSucceeded ? "text-[#4ade80]" : "text-[#f87171]"}`}>
             {publishMessage}
@@ -2336,26 +2502,47 @@ function VoiceAgentWorkspace({
         {reviewOpen ? (
           <section className="space-y-6 rounded-xl border border-[rgba(99,102,241,0.18)] bg-[#0d1018] p-5 sm:p-7">
             <div>
-              <h2 className="text-lg font-semibold text-[#e2e4ef]">Business information</h2>
+              <h2 className="text-lg font-semibold text-[#e2e4ef]">What we&apos;ve figured out</h2>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 {editableProfileFields.map(field => {
                   const value = profile[field];
-                  const label = field.replace(/_/g, " ").replace(/^./, character => character.toUpperCase());
+                  const labels: Record<EditableProfileField, string> = {
+                    business_name: "Name or organization (optional)",
+                    description: "Background (optional)",
+                    industry: "Area or topic (optional)",
+                    location: "Location (optional)",
+                    brands: "Names or brands to know (optional)",
+                    products_services: "Things to know about (optional)",
+                    target_customers: "Who will talk to your assistant?",
+                    customer_needs: "What should it help them with?",
+                    agent_name: "Assistant name",
+                    agent_purpose: "What should the assistant do?",
+                    agent_responsibilities: "What should it help with?",
+                    agent_personality: "Personality (optional)",
+                    communication_tone: "Speaking style (optional)",
+                    language: "Language (optional)",
+                    business_rules: "Important rules (optional)",
+                    escalation_rules: "When should it ask you or someone else for help? (optional)",
+                    human_handoff_conditions: "When should it recommend asking a person? (optional)",
+                  };
+                  const label = labels[field];
                   const textValue = Array.isArray(value) ? value.join("\n") : value || "";
                   return (
-                    <label key={field} className="text-xs capitalize text-[#a0a3b8]">
+                    <label key={field} className="text-xs text-[#a0a3b8]">
                       {label}
                       {listProfileFields.has(field) ? (
                         <textarea
                           rows={3}
                           value={textValue}
                           onChange={event => updateProfile(field, event.target.value)}
+                          disabled={saving || publishing}
                           className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm normal-case text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1]"
                         />
                       ) : (
                         <input
                           value={textValue}
                           onChange={event => updateProfile(field, event.target.value)}
+                          disabled={saving || publishing}
                           className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm normal-case text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1]"
                         />
                       )}
@@ -2365,27 +2552,62 @@ function VoiceAgentWorkspace({
               </div>
             </div>
             <div>
-              <h2 className="text-lg font-semibold text-[#e2e4ef]">Generated agent configuration</h2>
+              <h2 className="text-lg font-semibold text-[#e2e4ef]">How your assistant will work</h2>
               <div className="mt-4 grid gap-4">
                 {([
                   ["name", "Agent name"],
-                  ["description", "Description"],
-                  ["purpose", "Purpose"],
-                  ["goals", "Responsibilities"],
-                  ["tone", "Tone"],
+                  ["description", "What it does"],
+                  ["purpose", "What it is for"],
+                  ["goals", "What it should do"],
+                  ["personality", "Personality"],
+                  ["tone", "Speaking style"],
                   ["language", "Language"],
-                  ["systemInstructions", "Agent instructions"],
+                  ["businessContext", "Helpful background"],
+                  ["greeting", "How it should start a conversation"],
+                  ["fallbackMessage", "What it should say when it is unsure"],
+                  ["endMessage", "How it should end a conversation"],
+                  ["escalationRules", "When it should ask you or someone else for help"],
+                  ["humanHandoffConditions", "When it should recommend asking a person"],
+                  ["systemInstructions", "Extra instructions (advanced)"],
                 ] as const).map(([field, label]) => (
                   <label key={field} className="text-xs text-[#a0a3b8]">
                     {label}
                     <textarea
-                      rows={field === "systemInstructions" || field === "goals" ? 4 : 2}
+                      rows={field === "systemInstructions" || field === "goals" || field === "businessContext" || field === "escalationRules" || field === "humanHandoffConditions" ? 4 : 2}
                       value={form[field]}
                       onChange={event => updateConfiguration(field, event.target.value)}
+                      disabled={saving || publishing}
                       className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1]"
                     />
                   </label>
                 ))}
+                <label className="text-xs text-[#a0a3b8]">
+                  Topics the assistant can help with
+                  <textarea
+                    rows={3}
+                    value={form.allowedTopics.join("\n")}
+                    onChange={event => setForm(current => ({
+                      ...current,
+                      allowedTopics: event.target.value.split("\n").map(item => item.trim()).filter(Boolean),
+                    }))}
+                    disabled={saving || publishing || previewSaving}
+                    className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1] disabled:opacity-60"
+                  />
+                </label>
+                <label className="text-xs text-[#a0a3b8]">
+                  Topics the assistant should avoid
+                  <textarea
+                    rows={3}
+                    value={form.restrictedTopics.join("\n")}
+                    onChange={event => setForm(current => ({
+                      ...current,
+                      restrictedTopics: event.target.value.split("\n").map(item => item.trim()).filter(Boolean),
+                    }))}
+                    disabled={saving || publishing || previewSaving}
+                    className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1] disabled:opacity-60"
+                  />
+                </label>
+                <p className="text-xs leading-5 text-[#636680]">Extra instructions are optional. The assistant follows instructions, but it cannot perform actions or transfer calls unless a real service is connected.</p>
                 <label className="text-xs text-[#a0a3b8]">
                   Agent voice
                   <select
@@ -2411,7 +2633,7 @@ function VoiceAgentWorkspace({
                 disabled={saving || publishing}
                 className="rounded-md bg-[#7357e8] px-4 py-2 text-sm font-medium text-white hover:bg-[#6448d5] disabled:opacity-50"
               >
-                {saving ? "Saving changes..." : "Save changes"}
+                {saving ? "Saving changes..." : "Save changes and continue"}
               </button>
               {agent.status === "published" && (
                 <button
@@ -2437,23 +2659,42 @@ function VoiceAgentWorkspace({
         ) : (
           <>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-              <p className="text-sm text-[#8b8da3]">Text, image, and voice testing use the saved agent configuration.</p>
-              <button
-                type="button"
-                onClick={() => void openVoicePreview()}
-                disabled={previewSaving}
-                className="flex items-center gap-2 rounded-md bg-[#0284c7] px-3 py-2 text-sm font-medium text-white hover:bg-[#0369a1] disabled:opacity-50"
-              >
-                <Volume2 className="h-4 w-4" />
-                {previewSaving ? "Saving..." : "Test Voice Conversation"}
-              </button>
+              <p className="text-sm leading-6 text-[#8b8da3]">
+                Text tests use the saved assistant over HTTP. Speaking here only turns your speech into text; use Test Voice Conversation for the live WebSocket voice preview. Neither test connects a phone.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-md border border-[rgba(99,102,241,0.2)] p-1" role="group" aria-label="Interaction mode">
+                  {(["voice", "chat"] as const).map(mode => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={interactionMode === mode}
+                      onClick={() => onInteractionModeChange(mode)}
+                      className={`rounded px-2.5 py-1.5 text-xs font-medium capitalize ${interactionMode === mode ? "bg-[#1d4ed8] text-white" : "text-[#b4b8cc] hover:text-white"}`}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void openVoicePreview()}
+                  disabled={previewSaving}
+                  className="flex items-center gap-2 rounded-md bg-[#0284c7] px-3 py-2 text-sm font-medium text-white hover:bg-[#0369a1] disabled:opacity-50"
+                >
+                  <Volume2 className="h-4 w-4" />
+                  {previewSaving ? "Saving..." : "Test Voice Conversation"}
+                </button>
+              </div>
             </div>
             {error && <p role="alert" className="mb-3 text-sm text-[#f87171]">{error}</p>}
-            <TestStep form={form} agentId={agent.id} accessToken={accessToken} showConfiguredGreeting={false} allowImageAttachments active={active} />
+            <TestStep form={form} agentId={agent.id} accessToken={accessToken} showConfiguredGreeting={false} allowImageAttachments active={active} interactionMode={interactionMode} onInteractionModeChange={onInteractionModeChange} />
             {voicePreviewOpen && (
               <UseAgentModal
                 agent={{ ...agent, ...form }}
                 accessToken={accessToken}
+                interactionMode={interactionMode}
+                onInteractionModeChange={onInteractionModeChange}
                 onClose={() => setVoicePreviewOpen(false)}
               />
             )}
@@ -2754,9 +2995,19 @@ function AgentWizard({ initialForm, accessToken, onboardingSessionId, onBack, on
 
 // ─── USE AGENT MODAL ──────────────────────────────────────────────────────────
 
-function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessToken: string; onClose: () => void }) {
+function UseAgentModal({ agent, accessToken, interactionMode, onInteractionModeChange, onClose }: {
+  agent: Agent;
+  accessToken: string;
+  interactionMode?: InteractionMode;
+  onInteractionModeChange?: (mode: InteractionMode) => void;
+  onClose: () => void;
+}) {
+  const [localInteractionMode, setLocalInteractionMode] = useState<InteractionMode>("voice");
+  const selectedInteractionMode = interactionMode ?? localInteractionMode;
   const [callActive, setCallActive] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [voiceConnectionState, setVoiceConnectionState] = useState<"disconnected" | "connecting" | "ready" | "error">("disconnected");
   const [callDuration, setCallDuration] = useState(0);
   const [callError, setCallError] = useState("");
   const [messages, setMessages] = useState<TestMessage[]>([]);
@@ -2764,6 +3015,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
   const [chatSending, setChatSending] = useState(false);
   const [chatInput, setChatInput] = useState("");
   const [chatImages, setChatImages] = useState<TestImageAttachment[]>([]);
+  const messagesRef = useRef(messages);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const chatImageInputRef = useRef<HTMLInputElement>(null);
@@ -2787,6 +3039,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
   const voiceDiag = (event: string, details: Record<string, unknown> = {}) => {
     console.info(`[${new Date().toISOString()}] [VOICE DIAG] ${event}`, details);
   };
+  const currentConversationHistory = () => chatHistoryFromTranscript(messagesRef.current).slice(-20);
 
   const resampleFloat32To16k = (input: Float32Array, inputRate: number): Float32Array => {
     if (!Number.isFinite(inputRate) || inputRate <= 0 || inputRate === 16000) {
@@ -2841,6 +3094,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
     }
 
     playbackCompleteSentRef.current = true;
+    setIsSpeaking(false);
     socketRef.current?.send(JSON.stringify({
       event: "playback_complete",
       data: { generation },
@@ -2864,6 +3118,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       }
     }
     audioSourcesRef.current.clear();
+    setIsSpeaking(false);
     if (audioContextRef.current) {
       nextAudioTimeRef.current = audioContextRef.current.currentTime;
     }
@@ -2883,8 +3138,26 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
     return () => { if (timerRef.current) clearInterval(timerRef.current); };
   }, [callActive]);
 
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
   useEffect(() => () => {
+    const socket = socketRef.current;
+    socketRef.current = null;
+    socket?.close();
+    if (micProcessorRef.current) {
+      micProcessorRef.current.onaudioprocess = null;
+      micProcessorRef.current.disconnect();
+    }
+    micSourceRef.current?.disconnect();
+    for (const track of micStreamRef.current?.getTracks() || []) track.stop();
+    for (const source of audioSourcesRef.current) {
+      try {
+        source.stop();
+      } catch {
+        // Ignore sources that have already ended.
+      }
+    }
+    void audioContextRef.current?.close();
     for (const previewUrl of chatImagePreviewUrlsRef.current) URL.revokeObjectURL(previewUrl);
     chatImagePreviewUrlsRef.current.clear();
   }, []);
@@ -2892,13 +3165,22 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
   const formatDuration = (s: number) => `${Math.floor(s / 60).toString().padStart(2, "0")}:${(s % 60).toString().padStart(2, "0")}`;
 
   const startCall = () => {
+    const existingSocket = socketRef.current;
+    if (existingSocket?.readyState === WebSocket.OPEN) {
+      if (voiceConnectionState === "error") {
+        setCallActive(true);
+        retryVoice();
+      }
+      return;
+    }
+    if (existingSocket && existingSocket.readyState !== WebSocket.CLOSED) return;
     backendReadyRef.current = false;
+    setVoiceConnectionState("connecting");
     sessionStartedAtRef.current = performance.now();
     callStartedAtRef.current = sessionStartedAtRef.current;
     firstAudioReceivedRef.current = false;
     setCallError("");
     setCallActive(true);
-    setMessages([]);
     const audioContext = new AudioContext({ sampleRate: 16000 });
     audioContextRef.current = audioContext;
     voiceDiag("AudioContext created", { state: audioContext.state, sampleRate: audioContext.sampleRate });
@@ -2912,6 +3194,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       console.error("[BROWSER AUDIO] AudioContext resume FAILED", error);
       stopMicrophoneCapture();
       setCallActive(false);
+      setVoiceConnectionState("error");
       setProcessing(false);
       setIsListening(false);
       void audioContext.close();
@@ -2968,6 +3251,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
             return;
           }
           const source = context.createBufferSource();
+          setIsSpeaking(true);
           source.buffer = audioBuffer;
           source.connect(context.destination);
           source.onended = () => {
@@ -3015,6 +3299,7 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
         ttsCompleteGenerationRef.current = null;
         playbackCompleteSentRef.current = false;
         acceptingAudioRef.current = true;
+        setIsSpeaking(false);
         nextAudioTimeRef.current = audioContextRef.current?.currentTime || 0;
         return;
       }
@@ -3049,6 +3334,14 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       }
       if (message.event === "error") {
         setCallError(message.data?.message || "The voice session encountered an error.");
+        if (message.data?.type === "connection_error" || message.data?.type === "audio_error") {
+          backendReadyRef.current = false;
+          setVoiceConnectionState("error");
+          stopMicrophoneCapture();
+          stopScheduledAudio();
+          setIsSpeaking(false);
+        }
+        setProcessing(false);
       }
       if (message.event === "tts_complete") {
         ttsCompleteGenerationRef.current = message.data.generation;
@@ -3056,6 +3349,8 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       }
       if (message.event === "ready") {
         backendReadyRef.current = true;
+        setVoiceConnectionState("ready");
+        setCallError("");
         voiceDiag("owner preview runtime ready", {
           readyState: socket.readyState,
           elapsedMs: Math.round(performance.now() - sessionStartedAtRef.current),
@@ -3063,14 +3358,22 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       }
     };
     socket.onopen = () => {
+      socket.send(JSON.stringify({
+        event: "interaction_mode",
+        data: { mode: selectedInteractionMode, history: currentConversationHistory() },
+      }));
       voiceDiag("owner preview WebSocket connected", {
         readyState: socket.readyState,
         elapsedMs: Math.round(performance.now() - sessionStartedAtRef.current),
       });
     };
     socket.onclose = event => {
+      if (socketRef.current !== socket) return;
       backendReadyRef.current = false;
+      setVoiceConnectionState("error");
+      setIsSpeaking(false);
       if (event.reason) setCallError(event.reason);
+      else setCallError(current => current || "Voice connection closed. Text chat and image messages are still available.");
       voiceDiag("frontend websocket onclose", {
         closeCode: event.code,
         reason: event.reason,
@@ -3088,12 +3391,20 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
         isListening,
       });
       stopMicrophoneCapture();
+      stopScheduledAudio();
       setIsListening(false);
+      setIsSpeaking(false);
       setProcessing(false);
       setCallActive(false);
+      void audioContextRef.current?.close();
+      audioContextRef.current = null;
     };
     socket.onerror = event => {
+      if (socketRef.current !== socket) return;
       backendReadyRef.current = false;
+      setVoiceConnectionState("error");
+      setIsSpeaking(false);
+      setCallError("Voice connection failed. Text chat and image messages are still available.");
       voiceDiag("frontend websocket onerror", {
         eventType: event.type,
         readyState: socket.readyState,
@@ -3119,6 +3430,8 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
 
   const endCall = () => {
     backendReadyRef.current = false;
+    setVoiceConnectionState("disconnected");
+    setIsSpeaking(false);
     setCallActive(false);
     setIsListening(false);
     setProcessing(false);
@@ -3136,11 +3449,24 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
         isListening,
       });
     }
-    socketRef.current?.close();
+    const socket = socketRef.current;
     socketRef.current = null;
+    socket?.close();
     void audioContextRef.current?.close();
     audioContextRef.current = null;
   };
+
+  function retryVoice() {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      startCall();
+      return;
+    }
+    backendReadyRef.current = false;
+    setVoiceConnectionState("connecting");
+    setCallError("");
+    socket.send(JSON.stringify({ event: "retry_voice", data: {} }));
+  }
 
   const selectChatImages = (files: File[]) => {
     const additions: TestImageAttachment[] = [];
@@ -3177,14 +3503,16 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
     if ((!chatInput.trim() && chatImages.length === 0) || chatSending || processing || isListening) return;
     const text = chatInput.trim() || "Please describe the attached image.";
     const selectedImages = [...chatImages];
-    const history = chatHistoryFromTranscript(messages);
-    setMessages(prev => [...prev, {
+    const history = currentConversationHistory();
+    const userMessage: TestMessage = {
       id: `${Date.now()}-user`,
       role: "user",
       content: text,
       timestamp: new Date().toLocaleTimeString(),
       images: selectedImages.map(({ file, previewUrl }) => ({ name: file.name, previewUrl })),
-    }]);
+    };
+    messagesRef.current = [...messagesRef.current, userMessage];
+    setMessages(messagesRef.current);
     setChatInput("");
     setChatImages([]);
     setCallError("");
@@ -3198,29 +3526,57 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
           agent_id: agent.id,
           message: text,
           history,
+          ...(selectedInteractionMode ? { interaction_mode: selectedInteractionMode } : {}),
           images: await Promise.all(selectedImages.map(async ({ file }) => ({
             mime_type: file.type,
             data: await fileToBase64(file),
           }))),
         }),
       });
-      setMessages(prev => [...prev, {
+      const assistantMessage: TestMessage = {
         id: `${Date.now()}-agent`,
         role: "agent",
         content: data.response,
         timestamp: new Date().toLocaleTimeString(),
-      }]);
+      };
+      messagesRef.current = [...messagesRef.current, assistantMessage];
+      setMessages(messagesRef.current);
+      const socket = socketRef.current;
+      if (selectedInteractionMode && socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          event: "interaction_mode",
+          data: {
+            mode: selectedInteractionMode,
+            history: [...history, { role: "user", content: text }, { role: "assistant", content: data.response }],
+          },
+        }));
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Chat request failed.";
       setCallError(message);
-      setMessages(prev => [...prev, {
+      const errorMessage: TestMessage = {
         id: `${Date.now()}-error`,
         role: "agent",
         content: message,
         timestamp: new Date().toLocaleTimeString(),
-      }]);
+      };
+      messagesRef.current = [...messagesRef.current, errorMessage];
+      setMessages(messagesRef.current);
     } finally {
       setChatSending(false);
+    }
+  };
+
+  const selectInteractionMode = (mode: InteractionMode) => {
+    if (!selectedInteractionMode || selectedInteractionMode === mode) return;
+    if (onInteractionModeChange) onInteractionModeChange(mode);
+    else setLocalInteractionMode(mode);
+    const socket = socketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({
+        event: "interaction_mode",
+        data: { mode, history: currentConversationHistory() },
+      }));
     }
   };
 
@@ -3234,12 +3590,16 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       isListening,
     };
     voiceDiag("microphone button clicked", micState);
-    if (!callActive) {
+    if (!callActive || selectedInteractionMode === "chat") {
       voiceDiag("microphone guard: callActive is false", micState);
       return;
     }
     if (processing) {
       voiceDiag("microphone guard: processing is true", micState);
+      return;
+    }
+    if (!backendReadyRef.current) {
+      setCallError("Voice recognition is not connected yet. Wait for it to be ready or retry voice.");
       return;
     }
     if (isListening) {
@@ -3419,9 +3779,13 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
       <div className="w-full max-w-sm bg-[#0d1018] border border-[rgba(99,102,241,0.2)] rounded-2xl overflow-hidden shadow-2xl shadow-[rgba(0,0,0,0.5)]">
         {/* Header */}
         <div className="flex items-center gap-3 p-4 border-b border-[rgba(99,102,241,0.14)]">
-          <div className="w-10 h-10 rounded-xl bg-[rgba(99,102,241,0.15)] flex items-center justify-center">
-            <Bot className="w-5 h-5 text-[#6366f1]" />
-          </div>
+          {agent.logoDataUrl ? (
+            <img src={agent.logoDataUrl} alt={`${agent.name} logo`} className="h-10 w-10 shrink-0 rounded-xl object-cover" />
+          ) : (
+            <div className="w-10 h-10 rounded-xl bg-[rgba(99,102,241,0.15)] flex items-center justify-center">
+              <Bot className="w-5 h-5 text-[#6366f1]" />
+            </div>
+          )}
           <div className="flex-1 min-w-0">
             <p className="text-sm font-semibold text-[#e2e4ef] truncate" style={{ fontFamily: "Outfit, sans-serif" }}>{agent.name}</p>
             <p className="text-xs text-[#636680]">{LLM_PROVIDERS[agent.llmProvider]?.name} · {TTS_PROVIDERS[agent.ttsProvider]?.name}</p>
@@ -3445,23 +3809,43 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
         </div>
 
         {callError && <p role="alert" className="border-b border-[rgba(239,68,68,0.2)] bg-[rgba(239,68,68,0.08)] px-4 py-2 text-xs text-[#fca5a5]">{callError}</p>}
+        {selectedInteractionMode && (
+          <div className="flex justify-end border-b border-[rgba(99,102,241,0.14)] px-4 py-2">
+            <div className="inline-flex rounded-md border border-[rgba(99,102,241,0.2)] p-1" role="group" aria-label="Interaction mode">
+              {(["voice", "chat"] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={selectedInteractionMode === mode}
+                  disabled={processing || chatSending || isListening}
+                  onClick={() => selectInteractionMode(mode)}
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium capitalize disabled:opacity-40 ${selectedInteractionMode === mode ? "bg-[#1d4ed8] text-white" : "text-[#b4b8cc] hover:text-white"}`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Transcript */}
         <div className="h-64 overflow-y-auto p-4 space-y-3" style={{ scrollbarWidth: "none" }}>
-          {!callActive ? (
+          {messages.length === 0 && (
             <div className="h-full flex flex-col justify-center gap-3 p-4 text-left">
               <p className="text-sm text-[#e2e4ef] font-medium">Talk to {agent.name}</p>
               <p className="text-xs text-[#636680]">Voice: {agent.voice} · {agent.language.toUpperCase()}</p>
+              <p className="text-xs text-[#636680]">
+                {voiceConnectionState === "connecting" ? "Connecting voice..." : voiceConnectionState === "error" ? "Voice is unavailable. Chat and image messages remain available." : "Start voice when you are ready, or send a text message."}
+              </p>
             </div>
-          ) : (
-            <>
-              {messages.map(msg => (
+          )}
+          {messages.map(msg => (
                 <div key={msg.id} className={cn("flex gap-2", msg.role === "user" ? "flex-row-reverse" : "")}>
                   <div className={cn(
                     "w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0 text-xs",
                     msg.role === "user" ? "bg-[#1a2030] text-[#636680]" : "bg-[rgba(99,102,241,0.2)] text-[#6366f1]"
                   )}>
-                    {msg.role === "user" ? <User className="w-3 h-3" /> : <Bot className="w-3 h-3" />}
+                    {msg.role === "user" ? <User className="w-3 h-3" /> : agent.logoDataUrl ? <img src={agent.logoDataUrl} alt="" className="h-6 w-6 rounded-full object-cover" /> : <Bot className="w-3 h-3" />}
                   </div>
                   <div className={cn(
                     "px-3 py-2 rounded-xl text-xs max-w-[75%]",
@@ -3483,34 +3867,32 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
                     )}
                   </div>
                 </div>
-              ))}
-              {(processing || isListening || chatSending) && (
+          ))}
+          {(processing || isListening || chatSending) && (
                 <div className="flex gap-2">
-                  <div className="w-6 h-6 rounded-full bg-[rgba(99,102,241,0.2)] flex items-center justify-center flex-shrink-0">
-                    <Bot className="w-3 h-3 text-[#6366f1]" />
-                  </div>
+                  {agent.logoDataUrl ? (
+                    <img src={agent.logoDataUrl} alt="" className="h-6 w-6 shrink-0 rounded-full object-cover" />
+                  ) : (
+                    <div className="w-6 h-6 rounded-full bg-[rgba(99,102,241,0.2)] flex items-center justify-center flex-shrink-0">
+                      <Bot className="w-3 h-3 text-[#6366f1]" />
+                    </div>
+                  )}
                   <div className="px-3 py-2 rounded-xl bg-[rgba(99,102,241,0.08)] border border-[rgba(99,102,241,0.15)] flex items-center gap-1">
                     {[0, 1, 2].map(i => (
                       <div key={i} className="w-1.5 h-1.5 rounded-full bg-[#6366f1] animate-bounce" style={{ animationDelay: `${i * 150}ms` }} />
                     ))}
                   </div>
                 </div>
-              )}
-              <div ref={chatEndRef} />
-            </>
           )}
+          <div ref={chatEndRef} />
         </div>
 
         {/* Controls */}
         <div className="p-4 border-t border-[rgba(99,102,241,0.14)]">
-          {!callActive ? (
-            <button onClick={startCall}
-              className="w-full flex items-center justify-center gap-2 py-3 bg-[#22c55e] text-white text-sm font-semibold rounded-xl hover:bg-[#16a34a] transition-colors shadow-lg shadow-[rgba(34,197,94,0.25)]">
-              <Phone className="w-4 h-4" /> Start Conversation
-            </button>
-          ) : (
-            <>
-              <form
+          {voiceConnectionState === "connecting" && (
+            <p className="mb-2 text-center text-xs text-[#a0a3b8]" role="status">Connecting voice providers...</p>
+          )}
+          <form
                 onSubmit={event => { event.preventDefault(); void sendChatMessage(); }}
                 className="mb-3 space-y-2"
               >
@@ -3578,7 +3960,30 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
                     <Send className="h-4 w-4" />
                   </button>
                 </div>
-              </form>
+          </form>
+          <p className="mb-3 text-center text-xs text-[#8b8da3]" role="status" aria-live="polite">
+            {isListening
+              ? "Listening"
+              : processing || chatSending
+                ? "Processing response"
+                : isSpeaking
+                  ? "Speaking"
+                  : voiceConnectionState === "connecting"
+                    ? "Connecting"
+                    : voiceConnectionState === "error"
+                      ? "Voice connection error. Retry voice or continue by text."
+                      : voiceConnectionState === "ready"
+                        ? "Voice connected"
+                        : "Voice disconnected. Chat and image messages are available."}
+          </p>
+          {!callActive ? (
+            <button onClick={startCall}
+              disabled={voiceConnectionState === "connecting"}
+              className="w-full flex items-center justify-center gap-2 py-3 bg-[#22c55e] text-white text-sm font-semibold rounded-xl hover:bg-[#16a34a] transition-colors shadow-lg shadow-[rgba(34,197,94,0.25)] disabled:cursor-not-allowed disabled:opacity-50">
+              <Phone className="w-4 h-4" /> {voiceConnectionState === "connecting" ? "Connecting voice..." : voiceConnectionState === "error" ? "Retry voice" : "Start Voice Conversation"}
+            </button>
+          ) : (
+            <>
               <div className="flex items-center justify-between gap-2">
                 <button onClick={endCall}
                   className="w-12 h-12 rounded-full bg-[#ef4444] text-white flex items-center justify-center hover:bg-[#dc2626] transition-colors">
@@ -3591,9 +3996,19 @@ function UseAgentModal({ agent, accessToken, onClose }: { agent: Agent; accessTo
                   <Download className="w-3.5 h-3.5" />
                   Download Transcript
                 </button>
+                {voiceConnectionState === "error" && (
+                  <button
+                    onClick={retryVoice}
+                    className="flex h-10 items-center justify-center gap-2 rounded-lg border border-[rgba(99,102,241,0.2)] px-3 text-xs text-[#b4b8cc] hover:text-white"
+                    aria-label="Retry voice connection"
+                    title="Retry voice connection"
+                  >
+                    Retry voice
+                  </button>
+                )}
                 <button
                   onClick={handleMic}
-                  disabled={isListening || processing || chatSending}
+                  disabled={selectedInteractionMode === "chat" || voiceConnectionState !== "ready" || isListening || processing || chatSending}
                   className={cn(
                     "w-16 h-16 rounded-full flex items-center justify-center transition-all shadow-lg",
                     isListening
@@ -3761,7 +4176,9 @@ function Dashboard({ agents, onCreateAgent, onPublishAgent, onIntegrateAgent, on
                   <td className="px-4 py-3.5">
                     <div className="flex items-center gap-3">
                       <div className="w-8 h-8 rounded-lg bg-[rgba(99,102,241,0.12)] flex items-center justify-center flex-shrink-0">
-                        <Bot className="w-4 h-4 text-[#6366f1]" />
+                        {agent.logoDataUrl
+                          ? <img src={agent.logoDataUrl} alt={`${agent.name} logo`} className="h-8 w-8 rounded-lg object-cover" />
+                          : <Bot className="w-4 h-4 text-[#6366f1]" />}
                       </div>
                       <div>
                         <p className="font-medium text-[#e2e4ef] text-sm leading-tight">{agent.name}</p>
@@ -3809,12 +4226,14 @@ function Dashboard({ agents, onCreateAgent, onPublishAgent, onIntegrateAgent, on
                           <Zap className="w-3 h-3" /> Publish
                         </button>
                       )}
-                      <button
-                        onClick={() => onIntegrateAgent(agent)}
-                        className="flex items-center gap-1 px-2.5 py-1.5 bg-[rgba(34,197,94,0.08)] border border-[rgba(34,197,94,0.2)] text-[#22c55e] text-xs rounded-lg hover:bg-[rgba(34,197,94,0.16)] transition-colors whitespace-nowrap"
-                      >
-                        <Radio className="w-3 h-3" /> Integrate Agent
-                      </button>
+                      {agent.status === "published" && (
+                        <button
+                          onClick={() => onIntegrateAgent(agent)}
+                          className="flex items-center gap-1 px-2.5 py-1.5 bg-[rgba(34,197,94,0.08)] border border-[rgba(34,197,94,0.2)] text-[#22c55e] text-xs rounded-lg hover:bg-[rgba(34,197,94,0.16)] transition-colors whitespace-nowrap"
+                        >
+                          <Radio className="w-3 h-3" /> Integrate Agent
+                        </button>
+                      )}
                       <button
                         onClick={() => onEditAgent(agent)}
                         className="flex items-center gap-1 px-2.5 py-1.5 bg-[rgba(99,102,241,0.1)] border border-[rgba(99,102,241,0.2)] text-[#a78bfa] text-xs rounded-lg hover:bg-[rgba(99,102,241,0.2)] transition-colors"
@@ -3909,6 +4328,11 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
 
   const [view, setView] = useState<View>("dashboard");
+  const [resumeCandidateId, setResumeCandidateId] = useState<string | null>(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem("activeOnboardingSessionId") : null,
+  );
+  const [onboardingGeneration, setOnboardingGeneration] = useState(0);
+  const [resumeError, setResumeError] = useState("");
   const [createModeOpen, setCreateModeOpen] = useState(false);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalog | null>(null);
@@ -3919,9 +4343,13 @@ export default function App() {
     sessionId: string;
     agent: Agent;
     profile: BusinessProfile;
+    startInTesting: boolean;
+    openReviewOnMount: boolean;
+    interactionMode: InteractionMode;
   } | null>(null);
   const [useAgentTarget, setUseAgentTarget] = useState<Agent | null>(null);
   const [integrationTarget, setIntegrationTarget] = useState<Agent | null>(null);
+  const logoRequestsRef = useRef(new Map<string, Promise<Agent>>());
 
 
   useEffect(() => {
@@ -4032,6 +4460,130 @@ if (!session) {
     setCreateModeOpen(true);
   };
 
+  const clearResumeCandidate = (sessionId: string) => {
+    if (window.localStorage.getItem("activeOnboardingSessionId") === sessionId) {
+      window.localStorage.removeItem("activeOnboardingSessionId");
+    }
+    setResumeCandidateId(current => current === sessionId ? null : current);
+  };
+
+  const openSavedAgent = async (agentId: string, fallbackAgent?: Agent) => {
+    setOnboardingReviewSessionId(null);
+    try {
+      const data = await apiRequest(`/api/v1/agents/${agentId}`, {
+        accessToken: session?.access_token,
+      });
+      const agent = mapAgent(data);
+      if (agent.onboarding_session_id) {
+        try {
+          const onboardingSession = await apiRequest(
+            `/api/v1/onboarding/sessions/${agent.onboarding_session_id}`,
+            { accessToken: session?.access_token },
+          );
+          if (onboardingSession.profile) {
+            setEditingAgent(null);
+            setVoiceAgentContext({
+              sessionId: agent.onboarding_session_id,
+              agent,
+              profile: onboardingSession.profile,
+              startInTesting: false,
+              openReviewOnMount: false,
+              interactionMode: "voice",
+            });
+            setView("voice-test");
+            return;
+          }
+        } catch {
+          // Fall back to the saved agent configuration when its session is unavailable.
+        }
+      }
+      setEditingAgent(agent);
+      setView("wizard");
+    } catch (error) {
+      if (fallbackAgent) {
+        setEditingAgent(fallbackAgent);
+        setView("wizard");
+        return;
+      }
+      setResumeError(error instanceof Error ? error.message : "The saved agent could not be opened.");
+      setView("dashboard");
+    }
+  };
+
+  const handleResumeUnavailable = async (sessionId: string, agentId?: string | null) => {
+    clearResumeCandidate(sessionId);
+    setOnboardingReviewSessionId(null);
+    if (agentId) {
+      await openSavedAgent(agentId);
+      return;
+    }
+    setView("dashboard");
+    setResumeError("This onboarding session is no longer resumable.");
+  };
+
+  const handleResumeOnboarding = async () => {
+    if (!resumeCandidateId || !session?.access_token) return;
+    const candidateId = resumeCandidateId;
+    setResumeError("");
+    try {
+      const data = await apiRequest(`/api/v1/onboarding/sessions/${candidateId}`, {
+        accessToken: session.access_token,
+      });
+      const agentId = typeof data.agent_id === "string" && data.agent_id.trim()
+        ? data.agent_id
+        : null;
+      const completionRecorded = Boolean(data.completion_recorded ?? data.profile?.completion_recorded);
+      if (completionRecorded && agentId) {
+        try {
+          await apiRequest(`/api/v1/agents/${agentId}`, {
+            accessToken: session.access_token,
+          });
+          clearResumeCandidate(candidateId);
+          await openSavedAgent(agentId);
+          return;
+        } catch {
+          // A stale association must not prevent recovery of the onboarding session.
+        }
+      }
+      setOnboardingReviewSessionId(candidateId);
+      setOnboardingGeneration(current => current + 1);
+      setView("voice-onboarding");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The onboarding session could not be reopened.";
+      if (message.toLowerCase().includes("onboarding session not found")) {
+        clearResumeCandidate(candidateId);
+      }
+      setResumeError(message);
+    }
+  };
+
+  const handleReviewOnboardingConversation = async () => {
+    const onboardingSessionId = voiceAgentContext?.sessionId;
+    if (!onboardingSessionId || !session?.access_token) return;
+    setResumeError("");
+    try {
+      const data = await apiRequest(`/api/v1/onboarding/sessions/${onboardingSessionId}`, {
+        accessToken: session.access_token,
+      });
+      const completionRecorded = Boolean(data.completion_recorded ?? data.profile?.completion_recorded);
+      if (completionRecorded && data.agent_id) {
+        clearResumeCandidate(onboardingSessionId);
+        setResumeError("This onboarding conversation is complete. The saved agent remains available for editing.");
+        return;
+      }
+      setResumeCandidateId(onboardingSessionId);
+      setOnboardingReviewSessionId(onboardingSessionId);
+      setOnboardingGeneration(current => current + 1);
+      setView("voice-onboarding");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The onboarding conversation could not be reopened.";
+      if (message.toLowerCase().includes("onboarding session not found")) {
+        clearResumeCandidate(onboardingSessionId);
+      }
+      setResumeError(message);
+    }
+  };
+
   const handleCreatePromptAgent = () => {
     setCreateModeOpen(false);
     setEditingAgent(null);
@@ -4045,20 +4597,16 @@ if (!session) {
     setEditingAgent(null);
     setOnboardingDraft(null);
     setOnboardingReviewSessionId(null);
+    setResumeError("");
+    setOnboardingGeneration(current => current + 1);
     setView("voice-onboarding");
   };
 
   const handleEditAgent = (agent: Agent) => {
     setOnboardingDraft(null);
-    if (agent.onboarding_session_id) {
-      setEditingAgent(null);
-      setOnboardingReviewSessionId(agent.onboarding_session_id);
-      setView("voice-onboarding");
-      return;
-    }
     setOnboardingReviewSessionId(null);
-    setEditingAgent(agent);
-    setView("wizard");
+    setResumeError("");
+    void openSavedAgent(agent.id, agent);
   };
 
   const handleSaveAgent = async (
@@ -4092,6 +4640,38 @@ if (!session) {
     }
   };
 
+  const handleEnsureVoiceAgentLogo = async (
+    agent: Agent,
+    form: AgentForm,
+    regenerate = false,
+  ): Promise<Agent> => {
+    const pending = logoRequestsRef.current.get(agent.id);
+    if (pending) return pending;
+    if (!regenerate && (agent.logoDataUrl || form.logoDataUrl)) return agent;
+
+    let regenerationSeed = "";
+    if (regenerate) {
+      regenerationSeed = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random()}`;
+    }
+    const logoDataUrl = generateAgentLogoDataUrl(agent.id, form, regenerationSeed);
+    const request = handleSaveAgent({ ...form, logoDataUrl }, undefined, agent.id).then(saved => {
+      setVoiceAgentContext(current => current?.agent.id === saved.id
+        ? { ...current, agent: saved }
+        : current);
+      return saved;
+    });
+    logoRequestsRef.current.set(agent.id, request);
+    try {
+      return await request;
+    } finally {
+      if (logoRequestsRef.current.get(agent.id) === request) {
+        logoRequestsRef.current.delete(agent.id);
+      }
+    }
+  };
+
   const handlePublishAgent = async (agent: Agent) => {
     if (!window.confirm("Approve this configuration and publish it now?")) return;
     try {
@@ -4113,36 +4693,103 @@ if (!session) {
     fields: AgentFields,
     profile: BusinessProfile,
     associatedAgentId?: string | null,
+    startInTesting = false,
+    navigate = true,
+    synchronize = false,
+    interactionMode: InteractionMode = "voice",
   ): Promise<{ id: string }> => {
     let agent;
-    if (associatedAgentId) {
-      const existing = await apiRequest(`/api/v1/agents/${associatedAgentId}`, {
+    let resolvedAgentId = associatedAgentId || null;
+    if (!resolvedAgentId) {
+      const onboardingSession = await apiRequest(`/api/v1/onboarding/sessions/${sessionId}`, {
+        accessToken: session.access_token,
+      });
+      resolvedAgentId = onboardingSession.agent_id || null;
+    }
+    if (resolvedAgentId) {
+      const existing = await apiRequest(`/api/v1/agents/${resolvedAgentId}`, {
         accessToken: session.access_token,
       });
       const existingAgent = mapAgent(existing);
       const existingForm = formFromAgent(existingAgent);
+      const previousProfile = voiceAgentContext?.sessionId === sessionId
+        ? voiceAgentContext.profile
+        : profile;
+      const skipped = new Set(profile.resolved_optional_fields || []);
+      const profileChanged = (keys: Array<keyof BusinessProfile>) => keys.some(key =>
+        JSON.stringify(profile[key]) !== JSON.stringify(previousProfile[key]),
+      );
+      const contextKeys: Array<keyof BusinessProfile> = [
+        "business_name", "description", "industry", "location", "brands", "products_services",
+      ];
+      const instructionKeys: Array<keyof BusinessProfile> = [
+        "agent_name", "agent_purpose", "agent_responsibilities", "target_customers", "customer_needs",
+        "agent_personality", "communication_tone", "language", "business_rules", "escalation_rules",
+        "human_handoff_conditions", "business_name", "description", "industry", "location", "brands",
+        "products_services",
+      ];
+      const configuration = (
+        field: "name" | "description" | "purpose" | "goals" | "personality" | "tone" | "language" | "businessContext" | "systemInstructions" | "escalationRules" | "humanHandoffConditions",
+        value: string,
+        keys: Array<keyof BusinessProfile>,
+        aliases: string[],
+      ): string => {
+        const existingValue = existingForm[field];
+        const draftValue = typeof existingValue === "string" ? existingValue : "";
+        const configurationChanged = JSON.stringify(profile.agent_configuration?.[field])
+          !== JSON.stringify(previousProfile.agent_configuration?.[field]);
+        const shouldReplace = !draftValue.trim()
+          || configurationChanged
+          || profileChanged(keys)
+          || aliases.some(alias => skipped.has(alias));
+        if (synchronize && configurationChanged) return value;
+        return value.trim() && (!synchronize || shouldReplace) ? value : draftValue || value;
+      };
       agent = await handleSaveAgent({
         ...existingForm,
-        name: fields.name || existingForm.name,
-        description: fields.description || existingForm.description,
-        purpose: fields.purpose || existingForm.purpose,
-        goals: fields.goals || existingForm.goals,
-        tone: fields.tone || existingForm.tone,
-        language: fields.language || existingForm.language,
-        businessContext: fields.businessContext || existingForm.businessContext,
-        systemInstructions: fields.systemInstructions || existingForm.systemInstructions,
-        allowedTopics: fields.allowedTopics || existingForm.allowedTopics,
-        restrictedTopics: fields.restrictedTopics || existingForm.restrictedTopics,
-        escalationRules: fields.escalationRules || existingForm.escalationRules,
-        humanHandoffConditions: fields.humanHandoffConditions || existingForm.humanHandoffConditions,
-      }, undefined, associatedAgentId);
+        name: configuration("name", fields.name || existingForm.name || "New agent", ["agent_name"], ["name"]),
+        description: configuration("description", fields.description, ["description", "agent_purpose", "agent_responsibilities"], ["description"]),
+        agentType: "custom",
+        purpose: configuration("purpose", fields.purpose, ["agent_purpose"], []),
+        goals: configuration("goals", fields.goals, ["agent_responsibilities"], []),
+        personality: configuration("personality", fields.personality || "", ["agent_personality"], ["personality"]),
+        tone: configuration("tone", fields.tone, ["communication_tone"], ["tone"]),
+        language: configuration("language", fields.language, ["language"], ["language"]),
+        businessContext: configuration("businessContext", fields.businessContext, contextKeys, ["businessContext"]),
+        systemInstructions: configuration("systemInstructions", fields.systemInstructions || "", instructionKeys, ["instructions"]),
+        allowedTopics: profile.agent_configuration && Object.prototype.hasOwnProperty.call(profile.agent_configuration, "allowedTopics")
+          ? fields.allowedTopics || []
+          : fields.allowedTopics?.length ? fields.allowedTopics : existingForm.allowedTopics,
+        restrictedTopics: profile.agent_configuration && Object.prototype.hasOwnProperty.call(profile.agent_configuration, "restrictedTopics")
+          ? fields.restrictedTopics || []
+          : fields.restrictedTopics?.length ? fields.restrictedTopics : existingForm.restrictedTopics,
+        escalationRules: configuration("escalationRules", fields.escalationRules || "", ["escalation_rules"], ["escalationRules"]),
+        humanHandoffConditions: configuration("humanHandoffConditions", fields.humanHandoffConditions || "", ["human_handoff_conditions"], ["humanHandoffConditions"]),
+      }, undefined, resolvedAgentId);
     } else {
       const initialForm = voiceAgentForm(fields);
       agent = await handleSaveAgent(initialForm, sessionId);
     }
-    setVoiceAgentContext({ sessionId, agent, profile });
-    setView("voice-test");
+    setVoiceAgentContext({
+      sessionId,
+      agent,
+      profile,
+      startInTesting,
+      openReviewOnMount: navigate && !startInTesting,
+      interactionMode,
+    });
+    if (navigate) setView("voice-test");
     return { id: agent.id };
+  };
+
+  const handleSyncOnboardingAgent = async (
+    sessionId: string,
+    fields: AgentFields,
+    profile: BusinessProfile,
+    associatedAgentId: string,
+    interactionMode: InteractionMode,
+  ) => {
+    await handleOnboardingAgent(sessionId, fields, profile, associatedAgentId, false, false, true, interactionMode);
   };
 
   const handleSaveVoiceReview = async (
@@ -4151,6 +4798,25 @@ if (!session) {
     form: AgentForm,
     profile: BusinessProfile,
   ): Promise<{ agent: Agent; profile: BusinessProfile }> => {
+    const baselineForm = formFromAgent(agent);
+    const reviewedAgentFields: AgentFields = {
+      name: form.name,
+      description: form.description,
+      purpose: form.purpose,
+      goals: form.goals,
+      personality: form.personality,
+      tone: form.tone,
+      language: form.language,
+      businessContext: form.businessContext,
+      systemInstructions: form.systemInstructions,
+      allowedTopics: form.allowedTopics,
+      restrictedTopics: form.restrictedTopics,
+      escalationRules: form.escalationRules,
+      humanHandoffConditions: form.humanHandoffConditions,
+    };
+    const manualAgentFields = (Object.keys(reviewedAgentFields) as Array<keyof AgentFields>).filter(field =>
+      JSON.stringify(reviewedAgentFields[field]) !== JSON.stringify(baselineForm[field]),
+    );
     const profileValues = Object.fromEntries(
       editableProfileFields.map(field => [field, profile[field]]),
     );
@@ -4158,29 +4824,62 @@ if (!session) {
       `/api/v1/onboarding/sessions/${sessionId}/profile`,
       {
         method: "PATCH",
-        body: JSON.stringify(profileValues),
+        body: JSON.stringify({
+          ...profileValues,
+          agent_fields: reviewedAgentFields,
+          manual_agent_fields: manualAgentFields,
+        }),
         accessToken: session.access_token,
       },
     );
-    const previousConfiguration = agent as Agent & Partial<AgentForm>;
+    const refreshedFields: AgentFields = await apiRequest(
+      `/api/v1/onboarding/sessions/${sessionId}/agent-fields`,
+      { method: "POST", accessToken: session.access_token },
+    );
+    const baselineProfile = voiceAgentContext?.sessionId === sessionId
+      ? voiceAgentContext.profile
+      : profile;
+    const profileFieldChanged = (field: keyof BusinessProfile) =>
+      JSON.stringify(profile[field]) !== JSON.stringify(baselineProfile[field]);
+    const businessContextChanged = [
+      "business_name",
+      "description",
+      "industry",
+      "location",
+      "brands",
+      "products_services",
+      "target_customers",
+      "customer_needs",
+    ].some(field => profileFieldChanged(field as keyof BusinessProfile));
     const updatedForm: AgentForm = {
       ...form,
-      name: form.name === agent.name && reviewed.agent_fields.name
-        ? reviewed.agent_fields.name
-        : form.name,
-      description: form.description === agent.description
-        ? reviewed.agent_fields.description
-        : form.description,
-      purpose: form.purpose,
-      goals: form.goals,
-      tone: form.tone,
-      language: form.language,
-      businessContext: reviewed.agent_fields.businessContext,
-      systemInstructions: form.systemInstructions,
+      name: profileFieldChanged("agent_name") ? refreshedFields.name || form.name || "New agent" : form.name,
+      description: profileFieldChanged("description") ? refreshedFields.description || form.description : form.description,
+      purpose: profileFieldChanged("agent_purpose") ? refreshedFields.purpose || form.purpose : form.purpose,
+      goals: profileFieldChanged("agent_responsibilities") ? refreshedFields.goals || form.goals : form.goals,
+      personality: profileFieldChanged("agent_personality") ? refreshedFields.personality || "" : form.personality,
+      tone: profileFieldChanged("communication_tone") ? refreshedFields.tone || form.tone : form.tone,
+      language: profileFieldChanged("language") ? refreshedFields.language || form.language : form.language,
+      businessContext: businessContextChanged ? refreshedFields.businessContext || form.businessContext : form.businessContext,
+      systemInstructions: form.systemInstructions !== baselineForm.systemInstructions
+        ? form.systemInstructions
+        : refreshedFields.systemInstructions || form.systemInstructions,
+      allowedTopics: manualAgentFields.includes("allowedTopics")
+        ? form.allowedTopics
+        : refreshedFields.allowedTopics || form.allowedTopics,
+      restrictedTopics: manualAgentFields.includes("restrictedTopics")
+        ? form.restrictedTopics
+        : refreshedFields.restrictedTopics || form.restrictedTopics,
+      escalationRules: profileFieldChanged("escalation_rules")
+        ? refreshedFields.escalationRules || form.escalationRules
+        : form.escalationRules,
+      humanHandoffConditions: profileFieldChanged("human_handoff_conditions")
+        ? refreshedFields.humanHandoffConditions || form.humanHandoffConditions
+        : form.humanHandoffConditions,
     };
     const savedAgent = await handleSaveAgent(updatedForm, undefined, agent.id);
     setVoiceAgentContext(current => current
-      ? { ...current, agent: savedAgent, profile: reviewed.profile }
+      ? { ...current, agent: savedAgent, profile: reviewed.profile, openReviewOnMount: false }
       : current);
     return { agent: savedAgent, profile: reviewed.profile };
   };
@@ -4280,6 +4979,15 @@ if (!session) {
               </button>
             ))}
           </nav>
+          {view === "dashboard" && resumeCandidateId && (
+            <button
+              type="button"
+              onClick={() => void handleResumeOnboarding()}
+              className="shrink-0 rounded-md border border-[rgba(99,102,241,0.2)] px-3 py-1.5 text-sm text-[#b4b8cc] hover:bg-[#111520] hover:text-white"
+            >
+              Resume setup
+            </button>
+          )}
           <div className="ml-auto flex items-center gap-3">
             <button
   onClick={handleLogout}
@@ -4300,6 +5008,10 @@ if (!session) {
           </div>
         </div>
       </header>
+
+      {resumeError && (
+        <p role="alert" className="px-6 pt-3 text-sm text-[#f87171]">{resumeError}</p>
+      )}
 
       <Dialog open={createModeOpen} onOpenChange={setCreateModeOpen}>
         <DialogContent className="border-[rgba(99,102,241,0.2)] bg-[#0d1018] text-[#e2e4ef]">
@@ -4322,7 +5034,7 @@ if (!session) {
               className="rounded-lg border border-[rgba(99,102,241,0.2)] bg-[#111520] px-4 py-3 text-left text-sm font-semibold text-[#e2e4ef] transition-colors hover:border-[#6366f1] hover:bg-[rgba(99,102,241,0.12)]"
             >
               <span className="block">Voice Mode</span>
-              <span className="mt-1 block text-xs font-normal text-[#8b8da3]">Create your agent through a natural voice conversation, without writing prompts manually.</span>
+              <span className="mt-1 block text-xs font-normal text-[#8b8da3]">Tell us what you want your assistant to do. Speak naturally or type, and we&apos;ll help fill in the details.</span>
             </button>
           </div>
         </DialogContent>
@@ -4342,28 +5054,43 @@ if (!session) {
         />
       )}
 
-      <div className={view === "voice-onboarding" ? "" : "hidden"} aria-hidden={view !== "voice-onboarding"}>
+      <div className={view === "voice-onboarding" ? "xl:h-[calc(100dvh-3.5rem)] xl:min-h-0 xl:overflow-hidden" : "hidden"} aria-hidden={view !== "voice-onboarding"}>
         <VoiceOnboarding
+          key={`${onboardingGeneration}:${onboardingReviewSessionId || "new"}`}
           active={view === "voice-onboarding"}
           resumeSessionId={onboardingReviewSessionId}
-          onCreateAgent={handleOnboardingAgent}
+          onSessionStarted={sessionId => setResumeCandidateId(sessionId)}
+          onSessionFinished={sessionId => {
+            clearResumeCandidate(sessionId);
+            setOnboardingReviewSessionId(current => current === sessionId ? null : current);
+          }}
+          onResumeUnavailable={handleResumeUnavailable}
+          onCreateAgent={(sessionId, fields, profile, associatedAgentId, interactionMode = "voice") =>
+            handleOnboardingAgent(sessionId, fields, profile, associatedAgentId, false, true, false, interactionMode)}
+          onSyncAgent={handleSyncOnboardingAgent}
         />
       </div>
 
       {voiceAgentContext && (
         <div className={view === "voice-test" ? "" : "hidden"} aria-hidden={view !== "voice-test"}>
           <VoiceAgentWorkspace
-            key={`${voiceAgentContext.sessionId}:${voiceAgentContext.agent.id}`}
+            key={`${voiceAgentContext.sessionId}:${voiceAgentContext.agent.id}:${voiceAgentContext.agent.lastUpdated}:${voiceAgentContext.openReviewOnMount ? "review" : "normal"}`}
             sessionId={voiceAgentContext.sessionId}
+            startInTesting={voiceAgentContext.startInTesting}
+            openReviewOnMount={voiceAgentContext.openReviewOnMount}
+            interactionMode={voiceAgentContext.interactionMode}
+            onInteractionModeChange={interactionMode => setVoiceAgentContext(current =>
+              current ? { ...current, interactionMode } : current)}
             active={view === "voice-test"}
             agent={voiceAgentContext.agent}
             profile={voiceAgentContext.profile}
             accessToken={session.access_token}
             providerCatalog={providerCatalog}
             onBack={() => setView("dashboard")}
-            onReviewConversation={() => setView("voice-onboarding")}
+            onReviewConversation={() => void handleReviewOnboardingConversation()}
             onSave={handleSaveVoiceReview}
             onPublish={handlePublishVoiceAgent}
+            onEnsureLogo={handleEnsureVoiceAgentLogo}
           />
         </div>
       )}
