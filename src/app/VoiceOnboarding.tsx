@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Mic, MicOff, Paperclip, PhoneOff, Send, Volume2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, Mic, MicOff, Paperclip, PhoneOff, Send, Volume2 } from "lucide-react";
 import { supabase } from "../lib/supabase";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
@@ -32,37 +32,6 @@ export interface BusinessProfile {
   conflicts: Array<{ field: string; statement: string; quote: string; source: string }>;
 }
 
-export const editableProfileFields = [
-  "business_name",
-  "description",
-  "industry",
-  "location",
-  "brands",
-  "products_services",
-  "target_customers",
-  "customer_needs",
-  "agent_name",
-  "agent_purpose",
-  "agent_responsibilities",
-  "agent_personality",
-  "communication_tone",
-  "language",
-  "business_rules",
-  "escalation_rules",
-  "human_handoff_conditions",
-] as const satisfies readonly (keyof BusinessProfile)[];
-
-type EditableProfileField = typeof editableProfileFields[number];
-
-export const listProfileFields: ReadonlySet<EditableProfileField> = new Set([
-  "brands",
-  "products_services",
-  "target_customers",
-  "customer_needs",
-  "agent_responsibilities",
-  "business_rules",
-]);
-
 export interface AgentFields {
   name: string;
   description: string;
@@ -77,6 +46,9 @@ export interface AgentFields {
   restrictedTopics?: string[];
   escalationRules?: string;
   humanHandoffConditions?: string;
+  ttsProvider?: string;
+  ttsModel?: string;
+  voice?: string;
 }
 
 type TranscriptTurn = string | { role: "user" | "assistant"; content: string; sent_at?: string; mode?: InteractionMode };
@@ -150,7 +122,7 @@ type SpeechRecognitionWindow = Window & {
   webkitSpeechRecognition?: SpeechRecognitionConstructor;
 };
 
-const greeting = "Hi! What would you like your agent to do?";
+const greeting = "Hi! I'll help you create your AI agent. To get started, tell me what you'd like your agent to do. You can describe its main purpose in your own words.";
 
 const emptyAgentFields: AgentFields = {
   name: "",
@@ -219,7 +191,8 @@ export default function VoiceOnboarding({
   const sessionIdRef = useRef("");
   const transcriptRef = useRef("");
   const turnInFlightRef = useRef(false);
-  const retryTurnRef = useRef<{ text: string; sentAt: string } | null>(null);
+  const retryTurnRef = useRef<{ text: string; sentAt: string; turnId: string } | null>(null);
+  const [recoverableTurn, setRecoverableTurn] = useState<{ turnId: string; text: string; sentAt?: string; mode: InteractionMode; status: string } | null>(null);
   const sessionStartInFlightRef = useRef(false);
   const firstAssistantTimingRef = useRef<number | null>(null);
   const creationInFlightRef = useRef(false);
@@ -235,6 +208,7 @@ export default function VoiceOnboarding({
   const profileRef = useRef<BusinessProfile | null>(null);
   const agentFieldsRef = useRef<AgentFields>(emptyAgentFields);
   const summarySaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const summaryEditEpochRef = useRef(0);
   const pendingSummarySavesRef = useRef(new Set<Promise<void>>());
   const dirtySummaryFieldsRef = useRef(new Set<keyof AgentFields>());
   const summaryFieldVersionsRef = useRef(new Map<keyof AgentFields, number>());
@@ -319,9 +293,15 @@ export default function VoiceOnboarding({
     const fallback = () => speakWithBrowser(text, generation);
 
     try {
+      const voiceConfiguration = agentFieldsRef.current;
       const audioBlob = await onboardingRequest("/speech", {
         method: "POST",
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({
+          text,
+          ttsProvider: voiceConfiguration.ttsProvider,
+          ttsModel: voiceConfiguration.ttsModel,
+          voice: voiceConfiguration.voice,
+        }),
       }, "blob") as Blob;
       if (
         generation !== playbackGenerationRef.current
@@ -376,6 +356,7 @@ export default function VoiceOnboarding({
   };
 
   const editSummaryField = (field: keyof AgentFields, text: string) => {
+    summaryEditEpochRef.current += 1;
     const value = field === "allowedTopics" || field === "restrictedTopics"
       ? text.split("\n").map(item => item.trim()).filter(Boolean)
       : text;
@@ -670,6 +651,24 @@ export default function VoiceOnboarding({
       setCompletionRecorded(completionRecorded);
       setTranscript("");
       transcriptRef.current = "";
+      const recoverable = data.recoverable_turn;
+      if (recoverable?.turn_id && recoverable?.text) {
+        retryTurnRef.current = {
+          text: recoverable.text,
+          sentAt: recoverable.sent_at || new Date().toISOString(),
+          turnId: recoverable.turn_id,
+        };
+        setRecoverableTurn({
+          turnId: recoverable.turn_id,
+          text: recoverable.text,
+          sentAt: recoverable.sent_at,
+          mode: recoverable.mode === "chat" ? "chat" : "voice",
+          status: recoverable.processing_status || "failed_retryable",
+        });
+      } else {
+        retryTurnRef.current = null;
+        setRecoverableTurn(null);
+      }
       setConversationMessages(current => [
         ...savedMessages,
         ...current.filter(message => message.role === "system"),
@@ -754,7 +753,8 @@ export default function VoiceOnboarding({
     const submittedModeEpoch = modeEpochRef.current;
     const retrying = retryTurnRef.current?.text === normalizedText;
     const sentAt = retrying ? retryTurnRef.current!.sentAt : new Date().toISOString();
-    retryTurnRef.current = { text: normalizedText, sentAt };
+    const turnId = retrying ? retryTurnRef.current!.turnId : `turn-${crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36)}`;
+    retryTurnRef.current = { text: normalizedText, sentAt, turnId };
     turnInFlightRef.current = true;
     if (!retrying) {
       setConversationMessages(current => [...current, { role: "user", content: normalizedText, sentAt }]);
@@ -765,11 +765,13 @@ export default function VoiceOnboarding({
     setAssistantReply("");
     setIsProcessing(true);
     try {
+      const editEpochAtSubmit = summaryEditEpochRef.current;
       const data = await onboardingRequest(`/sessions/${submittedSessionId}/turns`, {
         method: "POST",
-        body: JSON.stringify({ text: normalizedText, sent_at: sentAt, mode: submittedMode }),
+        body: JSON.stringify({ text: normalizedText, sent_at: sentAt, turn_id: turnId, mode: submittedMode }),
       });
       if (sessionIdRef.current !== submittedSessionId) return;
+      if (summaryEditEpochRef.current !== editEpochAtSubmit) return;
       setCurrentProfile(data.profile, data.configuration_progress);
       setCurrentAgentFields(data.agent_fields || emptyAgentFields);
       const discoveryComplete = Boolean(data.discovery_finished ?? data.profile?.discovery_finished);
@@ -809,6 +811,7 @@ export default function VoiceOnboarding({
         setVoiceMessage("Your answer was saved, but no reply was returned. You can continue or resume this session later.");
       }
       retryTurnRef.current = null;
+      setRecoverableTurn(null);
       if (discoveryComplete && data.profile_ready) {
         void createAgent(data.profile);
       } else if (data.configuration_error) {
@@ -817,6 +820,7 @@ export default function VoiceOnboarding({
     } catch (error) {
       if (sessionIdRef.current === submittedSessionId) {
         setTextMessage(normalizedText);
+        setRecoverableTurn({ turnId, text: normalizedText, sentAt, mode: submittedMode, status: "failed_retryable" });
         setVoiceMessage(error instanceof Error ? error.message : "This turn could not be processed.");
       }
     } finally {
@@ -1184,6 +1188,19 @@ export default function VoiceOnboarding({
                 </div>
               )}
 
+              {recoverableTurn && sessionId && !isProcessing && (
+                <div className="ml-auto flex w-fit max-w-[88%] flex-wrap items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-950 sm:max-w-[75%]" role="alert">
+                  <p className="min-w-0 flex-1">Your answer was preserved but has not completed.</p>
+                  <button
+                    type="button"
+                    onClick={() => void submitTurn(recoverableTurn.text)}
+                    className="rounded-md bg-[#0369a1] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#075985]"
+                  >
+                    Retry answer
+                  </button>
+                </div>
+              )}
+
               {!sessionId && !isStarting && voiceMessage && (
                 <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[#fecaca] bg-[#fff1f2] p-3" role="alert">
                   <p className="min-w-0 flex-1 text-sm text-[#9f1239]">{voiceMessage}</p>
@@ -1370,61 +1387,218 @@ export default function VoiceOnboarding({
         </section>
 
         {consented && (
-          <aside className="order-3 min-w-0 xl:order-3 xl:min-h-0" aria-label="Agent Summary">
-            <section className="min-w-0 rounded-lg border border-[#476b62] bg-[#1a302f] p-4 shadow-[0_10px_28px_rgba(0,0,0,0.3)] sm:p-5">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <h2 className="text-sm font-semibold text-[#f0fdfa]">Agent Summary</h2>
-                <span className="max-w-full text-right text-[11px] leading-4 text-[#b8d5ca]" role="status">
-                  {isProcessing ? "Updating from your answer" : "Current summary"}
-                </span>
-              </div>
-              <div className={`mt-3 min-w-0 space-y-4 ${isProcessing ? "opacity-60" : ""}`} aria-live="polite">
-                {summarySections.map((section, index) => (
-                  <section key={section.title} className={index ? "border-t border-[#476b62] pt-3" : ""}>
-                    <h3 className="mb-2 text-xs font-semibold text-[#b8d5ca]">{section.title}</h3>
-                    <div className="space-y-3">
-                      {section.fields.map(row => {
-                        const rawValue = agentFields[row.field];
-                        const value = Array.isArray(rawValue) ? rawValue.join("\n") : rawValue || "";
-                        const multiline = [
-                          "description", "goals", "businessContext", "systemInstructions", "allowedTopics",
-                          "restrictedTopics", "escalationRules", "humanHandoffConditions",
-                        ].includes(row.field);
-                        const source = profile?.agent_configuration_provenance?.[row.field]?.source;
-                        const placeholder = source === "not_applicable" ? "Not needed for this assistant" : "Not specified yet";
-                        return (
-                          <label key={row.field} className="block min-w-0">
-                            <span className="text-xs font-medium text-[#b8d5ca]">{row.label}</span>
-                            {multiline ? (
-                              <textarea
-                                rows={row.field === "systemInstructions" || row.field === "businessContext" ? 3 : 2}
-                                value={value}
-                                placeholder={placeholder}
-                                disabled={isProcessing || isStarting || isCreatingAgent}
-                                onChange={event => {
-                                  editSummaryField(row.field, event.target.value);
-                                }}
-                                onBlur={event => void updateSummaryField(row.field, event.target.value)}
-                                className="mt-1 block w-full resize-y rounded border border-[#476b62] bg-[#132624] px-2 py-1.5 text-sm leading-5 text-[#f0fdfa] outline-none placeholder:text-[#77918a] focus:border-[#86b7a4] disabled:opacity-60"
-                              />
-                            ) : (
-                              <input
-                                value={value}
-                                placeholder={placeholder}
-                                disabled={isProcessing || isStarting || isCreatingAgent}
-                                onChange={event => editSummaryField(row.field, event.target.value)}
-                                onBlur={event => void updateSummaryField(row.field, event.target.value)}
-                                className="mt-1 block w-full min-w-0 rounded border border-[#476b62] bg-[#132624] px-2 py-1.5 text-sm leading-5 text-[#f0fdfa] outline-none placeholder:text-[#77918a] focus:border-[#86b7a4] disabled:opacity-60"
-                              />
-                            )}
-                          </label>
-                        );
-                      })}
+          <aside className="order-3 min-w-0 xl:order-3 xl:min-h-0" aria-label="Digital employee badge">
+            {(() => {
+              const tone = (agentFields.tone || profile?.communication_tone || "").trim();
+              const name = agentFields.name?.trim() || "";
+              const role = agentFields.purpose?.trim() || profile?.agent_purpose?.trim() || "";
+              const responsibilities = agentFields.goals?.trim()
+                ? agentFields.goals.split("\n").map(item => item.trim()).filter(Boolean)
+                : (profile?.agent_responsibilities || []).filter(Boolean);
+              const superpowers = [...new Set([
+                ...responsibilities,
+                ...(agentFields.allowedTopics || []).map(item => item.trim()).filter(Boolean),
+              ])];
+              const restrictions = (agentFields.restrictedTopics || []).filter(Boolean);
+              const rules = profile?.business_rules || [];
+              const escalation = agentFields.escalationRules?.trim()
+                || agentFields.humanHandoffConditions?.trim()
+                || profile?.escalation_rules?.trim()
+                || profile?.human_handoff_conditions?.trim()
+                || "";
+              const toneColor = /warm|friendly|playful/i.test(tone)
+                ? "#f59e0b"
+                : /calm|patient|gentle/i.test(tone)
+                  ? "#14b8a6"
+                  : /professional|formal|direct/i.test(tone)
+                    ? "#3b82f6"
+                    : "#7c9a92";
+              const intro = [
+                name ? `Hi, I'm ${name}.` : "",
+                tone ? `I speak in a ${tone.toLowerCase()} tone.` : "",
+                role ? `My main role is ${role.charAt(0).toLowerCase() + role.slice(1).replace(/[.]+$/, "")}.` : "",
+                escalation ? escalation.replace(/^/, "I ") : "",
+              ].filter(Boolean).join(" ");
+              const ringOffset = 100 - Math.min(100, Math.max(0, agentProgress));
+
+              return (
+                <section className="overflow-hidden rounded-lg border border-[#d7dedb] bg-[#f8faf9] shadow-[0_18px_45px_rgba(30,50,45,0.16)]">
+                  <div className="border-b border-[#e2e8e5] p-4 sm:p-5">
+                    <div className="flex items-start gap-3">
+                      <div
+                        className={`relative flex h-16 w-16 shrink-0 items-center justify-center rounded-full border-4 border-white shadow-md ${isSpeaking ? "animate-pulse" : ""}`}
+                        style={{ background: `radial-gradient(circle at 35% 30%, #fff 0 8%, ${toneColor} 36%, #26433b 100%)` }}
+                        aria-label="Agent voice avatar"
+                      >
+                        {isSpeaking && [0, 1, 2, 3].map(index => (
+                          <span
+                            key={index}
+                            className="absolute h-1.5 w-1.5 rounded-full bg-white"
+                            style={{ transform: `rotate(${index * 90}deg) translateY(-20px)` }}
+                          />
+                        ))}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <input
+                          value={name}
+                          placeholder="Agent name"
+                          disabled={isProcessing || isStarting || isCreatingAgent}
+                          onChange={event => editSummaryField("name", event.target.value)}
+                          onBlur={event => void updateSummaryField("name", event.target.value)}
+                          className="w-full border-0 border-b border-transparent bg-transparent text-lg font-semibold text-[#18312b] outline-none placeholder:text-[#8a9b96] focus:border-[#9cb4ad]"
+                          aria-label="Agent name"
+                        />
+                        <input
+                          value={role}
+                          placeholder="Role or title"
+                          disabled={isProcessing || isStarting || isCreatingAgent}
+                          onChange={event => editSummaryField("purpose", event.target.value)}
+                          onBlur={event => void updateSummaryField("purpose", event.target.value)}
+                          className="mt-1 w-full border-0 border-b border-transparent bg-transparent text-sm text-[#657771] outline-none placeholder:text-[#9aaaa5] focus:border-[#9cb4ad]"
+                          aria-label="Agent role"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void speakText(intro || "Hi, I'm your digital employee.")}
+                        disabled={!intro || isStarting || isEnded}
+                        className="flex h-10 shrink-0 items-center gap-2 rounded-full border border-[#cad7d2] bg-white px-3 text-xs font-semibold text-[#31584e] shadow-sm hover:bg-[#eff5f2] disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Volume2 className="h-4 w-4" aria-hidden="true" />
+                        <span className="hidden sm:inline">Hear voice</span>
+                        <span className="flex h-4 items-end gap-0.5" aria-hidden="true">
+                          {[3, 7, 11, 6].map((height, index) => (
+                            <span
+                              key={index}
+                              className={`w-0.5 rounded-full bg-[#52766b] ${isSpeaking ? "animate-pulse" : ""}`}
+                              style={{ height }}
+                            />
+                          ))}
+                        </span>
+                      </button>
                     </div>
-                  </section>
-                ))}
-              </div>
-            </section>
+                  </div>
+
+                  <div className="max-h-[calc(100vh-20rem)] overflow-y-auto p-4 sm:p-5" aria-live="polite">
+                    <section>
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-[#7a8d87]">Introduction</h3>
+                      {intro ? (
+                        <p className="mt-2 text-sm leading-6 text-[#31443f]">{intro}</p>
+                      ) : (
+                        <p className="mt-2 text-sm leading-6 text-[#7a8d87]">Add a name, role, tone, or responsibilities to complete the introduction.</p>
+                      )}
+                      <div className="mt-3 grid gap-2">
+                        <label className="text-xs font-medium text-[#657771]">
+                          Tone
+                          <input
+                            value={tone}
+                            placeholder="Tone not set"
+                            onChange={event => editSummaryField("tone", event.target.value)}
+                            onBlur={event => void updateSummaryField("tone", event.target.value)}
+                            className="mt-1 block w-full rounded-md border border-[#dfe7e3] bg-white px-2.5 py-2 text-sm text-[#31443f] outline-none focus:border-[#98b2a8]"
+                          />
+                        </label>
+                        <label className="text-xs font-medium text-[#657771]">
+                          Responsibilities
+                          <textarea
+                            rows={2}
+                            value={agentFields.goals || responsibilities.join("\n")}
+                            placeholder="Responsibilities not set"
+                            onChange={event => editSummaryField("goals", event.target.value)}
+                            onBlur={event => void updateSummaryField("goals", event.target.value)}
+                            className="mt-1 block w-full resize-y rounded-md border border-[#dfe7e3] bg-white px-2.5 py-2 text-sm text-[#31443f] outline-none focus:border-[#98b2a8]"
+                          />
+                        </label>
+                        <label className="text-xs font-medium text-[#657771]">
+                          Escalation
+                          <input
+                            value={escalation}
+                            placeholder="Escalation not set"
+                            onChange={event => editSummaryField("escalationRules", event.target.value)}
+                            onBlur={event => void updateSummaryField("escalationRules", event.target.value)}
+                            className="mt-1 block w-full rounded-md border border-[#dfe7e3] bg-white px-2.5 py-2 text-sm text-[#31443f] outline-none focus:border-[#98b2a8]"
+                          />
+                        </label>
+                      </div>
+                    </section>
+
+                    <section className="mt-5 border-t border-[#e2e8e5] pt-4">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-[#7a8d87]">Superpowers</h3>
+                      {superpowers.length > 0 ? (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {superpowers.map(item => (
+                            <span key={item} className="rounded-full bg-[#dfeee7] px-3 py-1.5 text-xs font-medium text-[#31584e]">{item}</span>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-2 text-xs text-[#899994]">No configured capabilities yet.</p>
+                      )}
+                    </section>
+
+                    <section className="mt-5 border-t border-[#e2e8e5] pt-4">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-[#7a8d87]">Knowledge base</h3>
+                      {uploadedDocuments.length > 0 ? (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {uploadedDocuments.map(document => (
+                            <span key={document.id} className="rounded-full border border-[#d8e2de] bg-white px-3 py-1.5 text-xs text-[#52665f]" title="Reference during onboarding; not connected as permanent agent knowledge">
+                              {document.filename} · Onboarding reference
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-2 text-xs text-[#899994]">No knowledge sources connected.</p>
+                      )}
+                    </section>
+
+                    <section className="mt-5 border-t border-[#e2e8e5] pt-4">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-[#7a8d87]">Do's &amp; Don'ts</h3>
+                      {(rules.length > 0 || restrictions.length > 0 || escalation) ? (
+                        <div className="mt-2 space-y-2">
+                          {rules.map(rule => (
+                            <div key={rule} className="flex gap-2 text-xs leading-5 text-[#52665f]">
+                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#3f8067]" />
+                              <span>{rule}</span>
+                            </div>
+                          ))}
+                          {restrictions.map(rule => (
+                            <div key={rule} className="flex gap-2 text-xs leading-5 text-[#52665f]">
+                              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#c46a4a]" />
+                              <span>{rule}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-2 text-xs text-[#899994]">No behavior rules specified.</p>
+                      )}
+                    </section>
+                  </div>
+
+                  <div className="sticky bottom-0 flex items-center justify-between gap-3 border-t border-[#dfe6e3] bg-[#f8faf9]/95 px-4 py-3 backdrop-blur sm:px-5">
+                    <div className="flex items-center gap-2">
+                      <div className="relative h-12 w-12 shrink-0">
+                        <svg className="h-12 w-12 -rotate-90" viewBox="0 0 42 42" aria-hidden="true">
+                          <circle cx="21" cy="21" r="17" fill="none" stroke="#dfe7e3" strokeWidth="4" />
+                          <circle cx="21" cy="21" r="17" fill="none" stroke="#4f7d6e" strokeWidth="4" strokeLinecap="round" strokeDasharray="106.81" strokeDashoffset={(ringOffset * 106.81) / 100} />
+                        </svg>
+                        <span className="absolute inset-0 flex items-center justify-center text-xs font-bold text-[#31584e]">{agentProgress}%</span>
+                      </div>
+                      <div>
+                        <p className="text-xs font-semibold text-[#31584e]">Ready to start</p>
+                        <p className="text-[11px] text-[#899994]">Based on profile readiness</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void testCurrentAgent()}
+                      disabled={isStartingTest || isCreatingAgent || !profileReady || !sessionId}
+                      className="h-11 rounded-full bg-[#31584e] px-4 text-sm font-semibold text-white shadow-sm hover:bg-[#294d43] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isStartingTest ? "Saving..." : `Call & Test ${name || "Agent"}`}
+                    </button>
+                  </div>
+                </section>
+              );
+            })()}
           </aside>
         )}
       </div>

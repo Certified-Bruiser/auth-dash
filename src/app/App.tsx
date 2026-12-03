@@ -1,8 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { supabase } from '../lib/supabase'
 import VoiceOnboarding, {
-  editableProfileFields,
-  listProfileFields,
   type AgentFields,
   type BusinessProfile,
   type InteractionMode,
@@ -31,7 +29,6 @@ import {
 
 type AgentStatus = "draft" | "testing" | "published";
 type View = "dashboard" | "wizard" | "voice-onboarding" | "voice-test" | "use-agent";
-type EditableProfileField = typeof editableProfileFields[number];
 
 interface Agent {
   id: string;
@@ -2245,14 +2242,6 @@ function VoiceAgentWorkspace({
     }
   }, [agent.logoDataUrl]);
 
-  const updateProfile = (field: typeof editableProfileFields[number], value: string) => {
-    setProfile(current => ({
-      ...current,
-      [field]: listProfileFields.has(field)
-        ? value.split("\n").map(item => item.trim()).filter(Boolean)
-        : value.trim() || null,
-    } as BusinessProfile));
-  };
   const updateConfiguration = (
     field: "name" | "description" | "purpose" | "goals" | "personality" | "tone" | "language" | "businessContext" | "escalationRules" | "humanHandoffConditions" | "greeting" | "fallbackMessage" | "endMessage" | "systemInstructions",
     value: string,
@@ -2501,56 +2490,6 @@ function VoiceAgentWorkspace({
         )}
         {reviewOpen ? (
           <section className="space-y-6 rounded-xl border border-[rgba(99,102,241,0.18)] bg-[#0d1018] p-5 sm:p-7">
-            <div>
-              <h2 className="text-lg font-semibold text-[#e2e4ef]">What we&apos;ve figured out</h2>
-              <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                {editableProfileFields.map(field => {
-                  const value = profile[field];
-                  const labels: Record<EditableProfileField, string> = {
-                    business_name: "Name or organization (optional)",
-                    description: "Background (optional)",
-                    industry: "Area or topic (optional)",
-                    location: "Location (optional)",
-                    brands: "Names or brands to know (optional)",
-                    products_services: "Things to know about (optional)",
-                    target_customers: "Who will talk to your assistant?",
-                    customer_needs: "What should it help them with?",
-                    agent_name: "Assistant name",
-                    agent_purpose: "What should the assistant do?",
-                    agent_responsibilities: "What should it help with?",
-                    agent_personality: "Personality (optional)",
-                    communication_tone: "Speaking style (optional)",
-                    language: "Language (optional)",
-                    business_rules: "Important rules (optional)",
-                    escalation_rules: "When should it ask you or someone else for help? (optional)",
-                    human_handoff_conditions: "When should it recommend asking a person? (optional)",
-                  };
-                  const label = labels[field];
-                  const textValue = Array.isArray(value) ? value.join("\n") : value || "";
-                  return (
-                    <label key={field} className="text-xs text-[#a0a3b8]">
-                      {label}
-                      {listProfileFields.has(field) ? (
-                        <textarea
-                          rows={3}
-                          value={textValue}
-                          onChange={event => updateProfile(field, event.target.value)}
-                          disabled={saving || publishing}
-                          className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm normal-case text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1]"
-                        />
-                      ) : (
-                        <input
-                          value={textValue}
-                          onChange={event => updateProfile(field, event.target.value)}
-                          disabled={saving || publishing}
-                          className="mt-1 block w-full rounded-md border border-[rgba(99,102,241,0.18)] bg-[#111520] px-3 py-2 text-sm normal-case text-[#d5d7e2] outline-none focus:ring-1 focus:ring-[#6366f1]"
-                        />
-                      )}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
             <div>
               <h2 className="text-lg font-semibold text-[#e2e4ef]">How your assistant will work</h2>
               <div className="mt-4 grid gap-4">
@@ -4817,15 +4756,11 @@ if (!session) {
     const manualAgentFields = (Object.keys(reviewedAgentFields) as Array<keyof AgentFields>).filter(field =>
       JSON.stringify(reviewedAgentFields[field]) !== JSON.stringify(baselineForm[field]),
     );
-    const profileValues = Object.fromEntries(
-      editableProfileFields.map(field => [field, profile[field]]),
-    );
     const reviewed = await apiRequest(
       `/api/v1/onboarding/sessions/${sessionId}/profile`,
       {
         method: "PATCH",
         body: JSON.stringify({
-          ...profileValues,
           agent_fields: reviewedAgentFields,
           manual_agent_fields: manualAgentFields,
         }),
